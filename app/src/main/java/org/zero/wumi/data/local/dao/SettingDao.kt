@@ -20,4 +20,8 @@ interface SettingDao {
     // 备份全量查询（spec §9.2 备份必须全量）
     @Query("SELECT * FROM settings")
     suspend fun allForBackup(): List<SettingEntity>
+
+    // 删除单键（PassStore.clear / 设置页断开同步清同步键用；settings 是设备本地态，不入 outbox）
+    @Query("DELETE FROM settings WHERE key = :key")
+    suspend fun delete(key: String)
 }
