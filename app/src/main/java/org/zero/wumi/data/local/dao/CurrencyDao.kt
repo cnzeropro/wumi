@@ -17,6 +17,11 @@ interface CurrencyDao {
     @Upsert
     suspend fun upsertAll(list: List<CurrencyEntity>)
 
+    /** 备份/导出全量读取（含软删墓碑）。 */
+    @Query("SELECT * FROM currencies")
+    suspend fun allForBackup(): List<CurrencyEntity>
+
+    /** 手改/拉取汇率；返回命中行数（0 = 币种不存在，调用方据此跳过 outbox 入队）。 */
     @Query("UPDATE currencies SET rateToBase = :rate, rateUpdatedAt = :at, updatedAt = :at WHERE code = :code")
-    suspend fun updateRate(code: String, rate: String, at: Long)
+    suspend fun updateRate(code: String, rate: String, at: Long): Int
 }

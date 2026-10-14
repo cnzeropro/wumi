@@ -192,6 +192,9 @@ class RecordViewModel @Inject constructor(
                     // 运行时守卫：目标账户缺失或与转出相同则忽略（canSave 已挡，此处防程序化调用）
                     val target = sel.targetAccountId
                     if (target == null || target == accId) return@launch
+                    // 跨币种运行时双保险（UI canSave 已限同币种）：目标账户币种须与源账户一致
+                    val targetAcc = accounts.first().find { it.id == target } ?: return@launch
+                    if (targetAcc.currency != acc.currency) return@launch
                     // v0.2 转账限同币种，本位币冗余恒按 1:1 记原币金额
                     txRepo.addTransfer(amount, acc.currency, amount, accId, target, date, sel.note)
                 }

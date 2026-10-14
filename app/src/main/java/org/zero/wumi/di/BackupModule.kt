@@ -17,6 +17,6 @@ object BackupModule {
 
     @Provides
     @Singleton
-    fun backupManager(@ApplicationContext ctx: Context, db: WumiDatabase): BackupManager =
-        BackupManager(db, File(ctx.filesDir, "backups"))
+    fun backupManager(@ApplicationContext ctx: Context, db: WumiDatabase, @DeviceId deviceId: String): BackupManager =
+        BackupManager(db, File(ctx.filesDir, "backups"), deviceId)
 }

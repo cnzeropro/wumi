@@ -17,6 +17,7 @@ import org.robolectric.annotation.Config
 import org.zero.wumi.data.local.WumiDatabase
 import org.zero.wumi.data.local.entity.AccountEntity
 import org.zero.wumi.data.local.entity.AccountType
+import org.zero.wumi.data.local.entity.CurrencyEntity
 import org.zero.wumi.util.uuid7
 import java.io.File
 
@@ -33,7 +34,7 @@ class BackupManagerTest {
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         db = Room.inMemoryDatabaseBuilder(ctx, WumiDatabase::class.java).allowMainThreadQueries().build()
         dir = File(ctx.filesDir, "backups").apply { mkdirs() }
-        mgr = BackupManager(db, dir)
+        mgr = BackupManager(db, dir, dev)
     }
 
     @After
@@ -84,5 +85,54 @@ class BackupManagerTest {
         mgr.restoreFrom(f)
         assertEquals(1, db.accountDao().observeAll().first().size)
         assertEquals("恢复我", db.accountDao().observeAll().first()[0].name)
+    }
+
+    @Test
+    fun backup_v2_contains_currencies_and_restore_seeds_back() = runTest {
+        // 造 1 币种 + 1 账户 → backupNow → clearAllTables → restoreFrom
+        db.currencyDao().upsertAll(
+            listOf(
+                CurrencyEntity(
+                    code = "USD", name = "美元", symbol = "$", decimals = 2, rateToBase = "7.12",
+                    rateUpdatedAt = 1L, id = uuid7(), createdAt = 1L, updatedAt = 1L, deviceId = dev,
+                ),
+            ),
+        )
+        db.accountDao().upsert(
+            AccountEntity(
+                id = uuid7(), name = "现金", emoji = "💵", currency = "USD",
+                initialBalanceMinor = 0, type = AccountType.CASH,
+                createdAt = 1L, updatedAt = 1L, deviceId = dev,
+            ),
+        )
+        val f = mgr.backupNow()
+        assertTrue(f.readText().contains("currencies"))   // v2 文件含币种表
+        db.clearAllTables()
+        assertEquals(0, db.currencyDao().observeAll().first().size)
+        mgr.restoreFrom(f)
+        // 恢复后 currencies 表由 restore 从文件写回（非空）
+        val restored = db.currencyDao().observeAll().first()
+        assertEquals(1, restored.size)
+        assertEquals("USD", restored[0].code)
+        assertEquals("7.12", restored[0].rateToBase)
+    }
+
+    @Test
+    fun restore_v1_legacy_file_still_works() = runTest {
+        // 手工构造无 currencies 字段的 JSON（formatVersion=1 形态）→ restoreFrom 不抛，
+        // 且清库后汇率表由 DefaultFx 缺省种子兜底为非空（v1 文件无币种数据）
+        val legacy = """
+            {
+              "formatVersion": 1,
+              "exportedAt": "2026-01-01T00:00:00",
+              "accounts": [],
+              "categories": [],
+              "transactions": [],
+              "settings": []
+            }
+        """.trimIndent()
+        val f = File(dir, "wumi-backup-legacy-v1.json").apply { writeText(legacy) }
+        mgr.restoreFrom(f)
+        assertEquals(21, db.currencyDao().observeAll().first().size)   // DefaultFx 全量种子
     }
 }

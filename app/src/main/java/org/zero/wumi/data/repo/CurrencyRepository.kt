@@ -3,6 +3,7 @@ package org.zero.wumi.data.repo
 import androidx.room.withTransaction
 import java.math.BigDecimal
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -42,37 +43,43 @@ class CurrencyRepository(
         dao.upsertAll(DefaultFx.defs(System.currentTimeMillis(), deviceId))
     }
 
-    /** 手改汇率：rate 须为 BigDecimal 合法且在 0 ~ 100000 之间（上界防换算溢出，与 UI 口径一致）；成功则更新并与 outbox 同事务入队。 */
+    /** 手改汇率：rate 须为 BigDecimal 合法且在 0 ~ 100000 之间（上界防换算溢出，与 UI 口径一致）；命中 ≥1 行才与 outbox 同事务入队并返回 true，币种不存在（0 行）返回 false。 */
     suspend fun updateRate(code: String, rate: String): Boolean {
         val d = runCatching { BigDecimal(rate) }.getOrNull() ?: return false
         if (d <= BigDecimal.ZERO || d > BigDecimal("100000")) return false
         val now = System.currentTimeMillis()
-        db.withTransaction {
-            dao.updateRate(code, d.stripTrailingZeros().toPlainString(), now)
-            outboxDao.enqueue(OutboxEntity(entityType = "currency", recordId = code, queuedAt = now))
+        val rows = db.withTransaction {
+            val n = dao.updateRate(code, d.stripTrailingZeros().toPlainString(), now)
+            if (n > 0) outboxDao.enqueue(OutboxEntity(entityType = "currency", recordId = code, queuedAt = now))
+            n
         }
-        return true
+        return rows > 0
     }
 
-    /** 拉取并刷新全部币种（allowed = [DefaultFx] 全部 code），返回成功更新的币种数；拉取失败零写入。 */
+    /** 拉取并刷新全部币种（allowed = [DefaultFx] 全部 code），返回成功更新的币种数（0 行命中不计入）；拉取失败零写入。 */
     suspend fun refreshAll(): Result<Int> = withContext(Dispatchers.IO) {
         // fetch 为阻塞 IO（HttpURLConnection），整体切 IO 调度器，避免调用方在 Main 卡 UI
         fetch(allCodes()).mapCatching { rates ->
             val now = System.currentTimeMillis()
             db.withTransaction {
+                var updated = 0
                 rates.forEach { (code, r) ->
-                    dao.updateRate(code, r, now)
-                    outboxDao.enqueue(OutboxEntity(entityType = "currency", recordId = code, queuedAt = now))
+                    // 0 行命中（币种已不存在）不入 outbox、不计入返回计数
+                    if (dao.updateRate(code, r, now) > 0) {
+                        outboxDao.enqueue(OutboxEntity(entityType = "currency", recordId = code, queuedAt = now))
+                        updated++
+                    }
                 }
+                updated
             }
-            rates.size
         }
     }
 
     /** 自动拉取开关（settings key autoFxRate），缺省开（非 "0" 即开）。 */
     suspend fun autoSyncEnabled(): Boolean = settingDao.get(AUTO_FX_KEY) != "0"
 
-    suspend fun setAutoSync(enabled: Boolean) {
+    /** 开关落盘须抗取消（NonCancellable）：协程被取消时写入不半途丢失，保证开关与 WorkManager 排期一致。 */
+    suspend fun setAutoSync(enabled: Boolean) = withContext(NonCancellable) {
         settingDao.put(SettingEntity(AUTO_FX_KEY, if (enabled) "1" else "0"))
     }
 

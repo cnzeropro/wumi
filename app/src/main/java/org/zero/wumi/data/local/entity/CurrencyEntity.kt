@@ -2,8 +2,10 @@ package org.zero.wumi.data.local.entity
 
 import androidx.room.Entity
 import androidx.room.PrimaryKey
+import kotlinx.serialization.Serializable
 
 /** 币种（v0.2 多币种）。汇率字符串存 1 外币 = ? 本位币（BigDecimal 解析，禁浮点）。 */
+@Serializable
 @Entity(tableName = "currencies")
 data class CurrencyEntity(
     @PrimaryKey val code: String,         // ISO 4217
