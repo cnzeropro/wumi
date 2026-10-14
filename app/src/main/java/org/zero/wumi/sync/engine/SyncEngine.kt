@@ -1,0 +1,428 @@
+package org.zero.wumi.sync.engine
+
+import androidx.room.withTransaction
+import java.io.IOException
+import java.util.Base64
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.long
+import org.zero.wumi.data.local.WumiDatabase
+import org.zero.wumi.data.local.entity.OutboxEntity
+import org.zero.wumi.data.local.entity.SyncMeta
+import org.zero.wumi.di.DeviceId
+import org.zero.wumi.sync.backend.PutResult
+import org.zero.wumi.sync.backend.RemoteFile
+import org.zero.wumi.sync.backend.SyncBackend
+import org.zero.wumi.sync.crypto.CryptoEngine
+import org.zero.wumi.sync.crypto.PassStore
+import org.zero.wumi.sync.crypto.WrongPassException
+
+/**
+ * 全量快照（压实与首初始化共用）：本机当前全表行的 [OpEntity] 集，云端单独成文件。
+ *
+ * 快照与 ops 分片同一行格式，消费侧经同一 LWW 升序回放合并——新设备（未注册水位）
+ * 先应用快照再消费余片，混合回放天然收敛。
+ */
+@Serializable
+private data class Snapshot(val entities: List<OpEntity>)
+
+/**
+ * 同步会话引擎（spec §3.2 七步）：本地 Room 唯一真相源不变，云端只存密文分片。
+ *
+ * 会话流程：
+ * ① GET manifest（404 → 首初始化：快照 + outbox 首片 + manifest 全部 create-only 上传）；
+ * ② 口令校验值比对（decrypt 失败或 passCheck 不符 → 终止，绝不拉错数据）；
+ * ③ 按本机水位拉 ops 分片 → 同 id 多版本按 (updatedAt, deviceId) 升序逐条 LWW 合并入 Room（事务内）；
+ * ④ outbox 出队 → 当前行全量转 OpBatch → create-only PUT 新片（片号被占则递增重试）→ 成功后同事务删行；
+ * ⑤ PUT manifest（If-Match=会话起始 ETag）→ 412 冲突回①重拉重放（≤3 轮防活锁）；
+ * ⑥ ops 片数 > 10 → 全量快照上传 + 清旧片（仅清「全体已注册设备水位均已越过」的片，保留最新 10）；
+ * ⑦ 本机水位（=已完整消费的最大片号）随 manifest 写回。
+ *
+ * **LWW 三理论边界与防线**（T7 审查裁决 A 强制落地）：
+ * - (a) 双设备带内乱序依赖：消费侧对同 id 多版本**按 updatedAt 升序**（次级 deviceId 升序）排序回放，
+ *   消灭传入顺序对终态的影响；
+ * - (b) 双设备同刻带内碰撞：跨设备 deviceId 字典序决胜（MergeEngine 原有语义）；
+ *   同设备（deviceId 相等 = 同一编辑流）改按 updatedAt 时间序（[MergeEngine] 语义修正），
+ *   同设备 V2/V1 不再随顺序翻转；
+ * - (c) ≥3 设备带内链环（A、B、C 同模糊区循环覆盖）：升序回放使带内链环收敛为
+ *   「(updatedAt, deviceId) 字典序最大」的终态，任意设备任意顺序一致。
+ *   **家庭共享（≥3 设备高频并写）上线前需重审 (c)** 的语义合理性。
+ *
+ * 边界补充：本地保留全部墓碑（merge 返回 null 时以墓碑行 upsert 落库而非物理删），
+ * 使后续到达的更旧活行仍会被本地墓碑压制——30 天物理清理属生产态治理，不在本引擎。
+ *
+ * 水位语义（简化口径）：manifest.devices[deviceId] = 该设备已完整消费的最大 ops 片号；
+ * 新设备不在注册表 → 先应用 latestSnapshot 再从头消费全部分片。
+ *
+ * @param db 本地库（五 DAO + outbox；合并与 outbox 删除均走库事务）
+ * @param backend 存储后端（真实 WebDAV / 内存模拟）
+ * @param passStore 口令存取（Keystore 加密，见 [PassStore]）
+ * @param deviceId 本机设备标识（LWW 决胜与水位注册键）
+ * @param clock 时钟注入（快照命名；测试可控）
+ */
+class SyncEngine(
+    private val db: WumiDatabase,
+    private val backend: SyncBackend,
+    private val passStore: PassStore,
+    @DeviceId private val deviceId: String,
+    private val clock: () -> Long = System::currentTimeMillis,
+) {
+
+    /** 会话结果：成功 / 失败（中文原因，直供 UI） / 离线（网络层失败，静默待补同步）。 */
+    sealed class SyncResult {
+        data object Success : SyncResult()
+
+        data class Failed(val reason: String) : SyncResult()
+
+        data object Offline : SyncResult()
+    }
+
+    /**
+     * 执行一次完整同步会话（幂等：重复执行收敛到同一终态）。
+     *
+     * 失败语义：口令未配置/错误 → [SyncResult.Failed]；网络层（IOException）→ [SyncResult.Offline]；
+     * 分片损坏（GCM 失败/JSON 畸形）→ 跳过该片继续，不致整体失败（spec §5）。
+     */
+    suspend fun sync(): SyncResult {
+        val pass = passStore.load() ?: return SyncResult.Failed("未配置加密口令")
+        return try {
+            runSession(pass)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: IOException) {
+            SyncResult.Offline
+        } catch (e: WrongPassException) {
+            SyncResult.Failed("口令错误")
+        } catch (e: Exception) {
+            SyncResult.Failed(e.message ?: "同步失败")
+        }
+    }
+
+    /** 连接探测：列出远端根目录成功即认为可达（设置页「保存并测试连接」）。 */
+    suspend fun testConnection(): Boolean = try {
+        backend.list(ROOT)
+        true
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        false
+    }
+
+    // ---- 会话主体（≤3 轮 manifest 乐观锁重试） ----
+
+    private suspend fun runSession(pass: CharArray): SyncResult {
+        var maxPushedSeq = 0 // 本会话内已确认写上云端的最大片号（含冲突轮残留，防孤儿片丢失）
+        for (round in 1..MAX_ROUNDS) {
+            val file = backend.get(MANIFEST_PATH)
+            if (file == null) {
+                // ① 首初始化：快照 + outbox 首片 + manifest，全部 create-only（裁决 B：
+                // 双设备并发首初始化互不清除，Conflict 者落回正常同步流）
+                backend.mkdir(ROOT)
+                backend.mkdir(OPS_DIR)
+                backend.mkdir(SNAPSHOTS_DIR)
+                val snapshotName = putSnapshot(pass, collectSnapshotEntities())
+                val pending = db.outboxDao().pending()
+                if (pending.isNotEmpty()) {
+                    maxPushedSeq = pushShards(pass, startSeq = 0, pending)
+                }
+                val cursor = maxPushedSeq
+                val manifest = Manifest(
+                    devices = mapOf(deviceId to cursor.toLong()),
+                    opsCursor = cursor,
+                    latestSnapshot = snapshotName,
+                    passCheck = passCheckOf(pass),
+                )
+                when (backend.put(MANIFEST_PATH, encrypt(pass, SyncJson.encodeToString(manifest)), SyncBackend.IF_NONE_MATCH_CREATE)) {
+                    is PutResult.Ok -> {
+                        db.withTransaction { db.outboxDao().deleteBySeqs(pending.map { it.seq }) }
+                        return SyncResult.Success
+                    }
+                    is PutResult.Conflict -> continue // 他设备先建成仓库：下一轮走正常流
+                }
+            }
+
+            // ② 口令闸：manifest 能解密 + 校验值相符才继续（GCM 失败由外层映射「口令错误」）
+            val manifest = decodeManifest(pass, file.bytes)
+            if (manifest.passCheck != passCheckOf(pass)) return SyncResult.Failed("口令错误")
+
+            // ③ 拉取合并：水位之后的全部分片（含 list 发现的孤儿片）
+            val existingSeqs = backend.list(OPS_DIR).mapNotNull(::shardSeqOf).sorted()
+            val effectiveCursor = maxOf(manifest.opsCursor, existingSeqs.lastOrNull() ?: 0)
+            pullAndMerge(pass, manifest, effectiveCursor)
+
+            // ④ outbox 出队推送（无可推返回 null）
+            val pending = db.outboxDao().pending()
+            if (pending.isNotEmpty()) {
+                maxPushedSeq = maxOf(maxPushedSeq, pushShards(pass, effectiveCursor, pending))
+            }
+
+            // ⑤⑦ manifest 写回：opsCursor 覆盖已知最大片号，水位=本机已消费到的片号
+            val newCursor = maxOf(effectiveCursor, maxPushedSeq)
+            val next = manifest.copy(
+                devices = manifest.devices + (deviceId to newCursor.toLong()),
+                opsCursor = newCursor,
+            )
+            if (next == manifest) return SyncResult.Success // 无新片且水位未变：幂等空转
+            when (val put = backend.put(MANIFEST_PATH, encrypt(pass, SyncJson.encodeToString(next)), file.etag)) {
+                is PutResult.Ok -> {
+                    // ⑥ 压实：片数超限 → 快照 + 清全体已消费的旧片
+                    compactIfNeeded(pass, next, put.etag, existingSeqs)
+                    return SyncResult.Success
+                }
+                is PutResult.Conflict -> continue // 412 → 回①重拉重放
+            }
+        }
+        return SyncResult.Failed("云端冲突重试超过 3 轮")
+    }
+
+    // ---- ③ 拉取与合并 ----
+
+    /** 拉取水位之后的分片并 LWW 合并入库；新设备（未注册）先应用最新快照（快照+ops 混合回放）。 */
+    private suspend fun pullAndMerge(pass: CharArray, manifest: Manifest, effectiveCursor: Int) {
+        val watermark = (manifest.devices[deviceId] ?: 0L).toInt()
+        val collected = mutableListOf<OpEntity>()
+
+        if (deviceId !in manifest.devices && manifest.latestSnapshot != null) {
+            val snapshotFile = backend.get("$ROOT/${manifest.latestSnapshot}")
+            if (snapshotFile != null) {
+                orNull { decodeSnapshot(pass, snapshotFile.bytes) }?.let { collected += it.entities }
+            }
+        }
+        for (seq in watermark + 1..effectiveCursor) {
+            val shard = backend.get(opsPath(seq)) ?: continue // 已被压实清空的片：内容在快照里
+            val batch = orNull { decodeOps(pass, shard.bytes) } ?: continue // 损坏片跳过不崩（spec §5）
+            collected += batch.entities
+        }
+        if (collected.isEmpty()) return
+
+        db.withTransaction {
+            collected.filter { it.table == TABLE_ACCOUNT }.mergeInto(
+                fetch = { db.accountDao().getById(it) },
+                decode = ::accountFromJson,
+                write = { db.accountDao().upsert(it) },
+            )
+            collected.filter { it.table == TABLE_CATEGORY }.mergeInto(
+                fetch = { db.categoryDao().getById(it) },
+                decode = ::categoryFromJson,
+                write = { db.categoryDao().upsert(it) },
+            )
+            collected.filter { it.table == TABLE_TRANSACTION }.mergeInto(
+                fetch = { db.transactionDao().getById(it) },
+                decode = ::transactionFromJson,
+                write = { db.transactionDao().insert(it) },
+            )
+            collected.filter { it.table == TABLE_CURRENCY }.mergeInto(
+                fetch = { db.currencyDao().getByCodeAny(it) },
+                decode = ::currencyFromJson,
+                write = { db.currencyDao().upsertAll(listOf(it)) },
+            )
+        }
+    }
+
+    /**
+     * 同 id 多版本按 (updatedAt, deviceId) 升序回放（升序铁律——消灭边界 (a) 顺序依赖与
+     * (c) 链环）；merge 返回 null 表示远端墓碑胜出，改以墓碑行本身继续回放并落库
+     * （保持墓碑可见性，压制后续到达的更旧活行）。终态与本地原行相同则免写。
+     */
+    private suspend fun <T : SyncMeta> List<OpEntity>.mergeInto(
+        fetch: suspend (String) -> T?,
+        decode: (JsonObject) -> T,
+        write: suspend (T) -> Unit,
+    ) {
+        for ((id, versions) in groupBy { it.id }) {
+            val sorted = versions.sortedWith(
+                compareBy({ it.payload.updatedAtOf() }, { it.payload.deviceIdOf() }),
+            )
+            val original = fetch(id)
+            var state = original
+            for (op in sorted) {
+                val remote = decode(op.payload)
+                state = MergeEngine.merge(state, remote) ?: remote
+            }
+            if (state != null && state != original) write(state)
+        }
+    }
+
+    // ---- ④ outbox 出队推送 ----
+
+    /** outbox 去重读出（只存 id 不存载荷）→ 当前行全量转 OpEntity；行已物理删则丢弃该条。 */
+    private suspend fun currentOp(entry: OutboxEntity): OpEntity? = when (entry.entityType) {
+        TABLE_ACCOUNT -> db.accountDao().getById(entry.recordId)?.let { OpEntity(TABLE_ACCOUNT, it.id, accountToJson(it)) }
+        TABLE_CATEGORY -> db.categoryDao().getById(entry.recordId)?.let { OpEntity(TABLE_CATEGORY, it.id, categoryToJson(it)) }
+        TABLE_TRANSACTION -> db.transactionDao().getById(entry.recordId)?.let { OpEntity(TABLE_TRANSACTION, it.id, transactionToJson(it)) }
+        TABLE_CURRENCY -> db.currencyDao().getByCodeAny(entry.recordId)?.let { OpEntity(TABLE_CURRENCY, it.code, currencyToJson(it)) }
+        else -> null // 未知表（前向兼容）：跳过
+    }
+
+    /**
+     * 推送 outbox：按 seq 升序读出 → (entityType, recordId) 去重取当前行 → ≤500 条/片
+     * create-only PUT（片号被占递增重试）→ 全部成功后**同一事务**删 outbox 行。
+     *
+     * @return 最后占用的片号；net 效果至少一次推送（PUT 成功而删行失败时下轮重推，LWW 幂等）
+     */
+    private suspend fun pushShards(pass: CharArray, startSeq: Int, pending: List<OutboxEntity>): Int {
+        val ops = LinkedHashMap<String, OpEntity>()
+        for (entry in pending.sortedBy { it.seq }) {
+            currentOp(entry)?.let { ops["${entry.entityType}/${entry.recordId}"] = it }
+        }
+        var seq = startSeq
+        if (ops.isNotEmpty()) {
+            for (chunk in ops.values.chunked(SHARD_MAX_ENTITIES)) {
+                seq = putNextFreeShard(pass, seq, chunk)
+            }
+        }
+        db.withTransaction { db.outboxDao().deleteBySeqs(pending.map { it.seq }) }
+        return seq
+    }
+
+    /** 从 [fromSeq]+1 起寻找空闲片号写入（create-only；被占=并发或孤儿片，递增重试）。 */
+    private suspend fun putNextFreeShard(pass: CharArray, fromSeq: Int, entities: List<OpEntity>): Int {
+        var seq = fromSeq
+        repeat(SHARD_SLOT_RETRIES) {
+            seq++
+            val bytes = encrypt(pass, SyncJson.encodeToString(OpBatch(seq, deviceId, entities)))
+            when (backend.put(opsPath(seq), bytes, SyncBackend.IF_NONE_MATCH_CREATE)) {
+                is PutResult.Ok -> return seq
+                is PutResult.Conflict -> Unit
+            }
+        }
+        throw IllegalStateException("ops shard slot exhausted beyond seq $fromSeq")
+    }
+
+    // ---- ⑥ 压实 ----
+
+    /**
+     * 片数 > 10 时压实：上传全量快照 → manifest 指向新快照（If-Match）→ 清旧片。
+     *
+     * 清片门槛：seq ≤ (opsCursor - 10) 且 ≤ **全体已注册设备的最小水位**——保证任何已注册
+     * 设备都不会再拉被清的片；未注册的新设备由 manifest.latestSnapshot 先行快照兜底。
+     * 清片实现为覆写空批次（SyncBackend 无 delete 原语）：清后的片解密为 0 实体，消费即无操作。
+     *
+     * 已知窄窗（记录在案）：新设备若恰在「读到旧 manifest」与「拉片」之间撞上首次压实清片，
+     * 可能错过被清内容——需要新设备同步与首次压实严格并发才会发生，家庭共享上线前一并重审。
+     */
+    private suspend fun compactIfNeeded(pass: CharArray, current: Manifest, etag: String, existingSeqs: List<Int>) {
+        try {
+            if (existingSeqs.size <= KEEP_SHARDS) return
+            val minWatermark = current.devices.values.minOrNull() ?: return
+            val clearable = existingSeqs.filter { it <= current.opsCursor - KEEP_SHARDS && it <= minWatermark }
+            if (clearable.isEmpty()) return
+
+            val snapshotName = putSnapshot(pass, collectSnapshotEntities())
+            val next = current.copy(latestSnapshot = snapshotName)
+            when (backend.put(MANIFEST_PATH, encrypt(pass, SyncJson.encodeToString(next)), etag)) {
+                is PutResult.Ok -> clearable.forEach { seq ->
+                    // manifest 先行（读新 manifest 的新设备走快照），随后才清片，最小化窄窗
+                    backend.put(opsPath(seq), encrypt(pass, SyncJson.encodeToString(OpBatch(seq, deviceId, emptyList()))), null)
+                }
+                is PutResult.Conflict -> Unit // 他设备抢先更新：本轮放弃压实（快照成无害孤儿），下轮重试
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // 压实是尽力而为：任何失败不影响本次同步已交付的数据正确性
+        }
+    }
+
+    // ---- 快照与工具 ----
+
+    /** 全表全量（含墓碑）转 [OpEntity]。 */
+    private suspend fun collectSnapshotEntities(): List<OpEntity> =
+        db.accountDao().allForBackup().map { OpEntity(TABLE_ACCOUNT, it.id, accountToJson(it)) } +
+            db.categoryDao().allForBackup().map { OpEntity(TABLE_CATEGORY, it.id, categoryToJson(it)) } +
+            db.transactionDao().allForBackup().map { OpEntity(TABLE_TRANSACTION, it.id, transactionToJson(it)) } +
+            db.currencyDao().allForBackup().map { OpEntity(TABLE_CURRENCY, it.code, currencyToJson(it)) }
+
+    /** 上传快照（create-only，文件名含时钟戳防覆盖）；返回仓内相对路径（manifest.latestSnapshot 值）。 */
+    private suspend fun putSnapshot(pass: CharArray, entities: List<OpEntity>): String {
+        var attempt = 0
+        while (true) {
+            val stamp = if (attempt == 0) "${clock()}" else "${clock()}-$attempt"
+            val relative = "$SNAPSHOTS_DIR_RELATIVE/snap-$stamp.json.enc"
+            val bytes = encrypt(pass, SyncJson.encodeToString(Snapshot(entities)))
+            when (backend.put("$ROOT/$relative", bytes, SyncBackend.IF_NONE_MATCH_CREATE)) {
+                is PutResult.Ok -> return relative
+                is PutResult.Conflict -> attempt++ // 同毫秒撞名：换名重试
+            }
+        }
+    }
+
+    private fun decodeManifest(pass: CharArray, bytes: ByteArray): Manifest =
+        SyncJson.decodeFromString<Manifest>(String(CryptoEngine.decrypt(bytes, pass), Charsets.UTF_8))
+
+    private fun decodeOps(pass: CharArray, bytes: ByteArray): OpBatch =
+        SyncJson.decodeFromString<OpBatch>(String(CryptoEngine.decrypt(bytes, pass), Charsets.UTF_8))
+
+    private fun decodeSnapshot(pass: CharArray, bytes: ByteArray): Snapshot =
+        SyncJson.decodeFromString<Snapshot>(String(CryptoEngine.decrypt(bytes, pass), Charsets.UTF_8))
+
+    private fun encrypt(pass: CharArray, plain: String): ByteArray =
+        CryptoEngine.encrypt(plain.toByteArray(Charsets.UTF_8), pass)
+
+    /**
+     * manifest 口令校验值：passCheckValue(口令, 固定盐) 的 Base64。
+     *
+     * 盐为常量（与 KEK 派生盐、PassStore 校验盐均不同源）：manifest 校验值须跨设备可比，
+     * 只能是口令的确定性函数；与 KEK 盐结构分离（KEK 盐仅在 CryptoEngine.encrypt 内部随机生成），
+     * 不触 T2 审查的「校验值即 KEK 本体」红线。
+     */
+    private fun passCheckOf(pass: CharArray): String =
+        Base64.getEncoder().encodeToString(CryptoEngine.passCheckValue(pass, PASS_CHECK_SALT))
+
+    private fun shardSeqOf(file: RemoteFile): Int? =
+        file.path.removePrefix("$OPS_DIR/").removeSuffix(".json.enc").toIntOrNull()
+
+    private fun JsonObject.updatedAtOf(): Long = getValue("updatedAt").jsonPrimitive.long
+
+    private fun JsonObject.deviceIdOf(): String = getValue("deviceId").jsonPrimitive.content
+
+    /** 损坏容忍执行：分片级解码失败（GCM/JSON）返回 null 由调用方跳过；取消属控制流须放行。 */
+    private inline fun <T> orNull(block: () -> T): T? = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    companion object {
+        /** 远端仓库根（spec §6.1 布局）。 */
+        const val ROOT = "/wumi"
+
+        const val MANIFEST_PATH = "$ROOT/manifest.json.enc"
+
+        const val OPS_DIR = "$ROOT/ops"
+
+        const val SNAPSHOTS_DIR = "$ROOT/snapshots"
+
+        /** 快照在 manifest 中记录的仓内相对路径前缀（latestSnapshot 字段值）。 */
+        private const val SNAPSHOTS_DIR_RELATIVE = "snapshots"
+
+        /** 表名（与 outbox.entityType / OpEntity.table 同域）。 */
+        private const val TABLE_ACCOUNT = "account"
+        private const val TABLE_CATEGORY = "category"
+        private const val TABLE_TRANSACTION = "transaction"
+        private const val TABLE_CURRENCY = "currency"
+
+        /** manifest 乐观锁重试轮数上限（spec §3.2⑤ 防活锁）。 */
+        private const val MAX_ROUNDS = 3
+
+        /** ops 分片容量上限（spec §3.1 ≤500 条/片）。 */
+        private const val SHARD_MAX_ENTITIES = 500
+
+        /** 压实保留的最近片数。 */
+        private const val KEEP_SHARDS = 10
+
+        /** 片号占用的递增重试上限（create-only 冲突=并发或孤儿片）。 */
+        private const val SHARD_SLOT_RETRIES = 64
+
+        /** manifest 口令校验值的固定派生盐（跨设备确定性；与 KEK 盐不同源）。 */
+        private val PASS_CHECK_SALT = "wumi-manifest-passcheck-v1".toByteArray(Charsets.UTF_8)
+
+        /** ops 片文件名：`ops/%04d.json.enc`（spec §3.1）。 */
+        fun opsPath(seq: Int): String = "$OPS_DIR/" + seq.toString().padStart(4, '0') + ".json.enc"
+    }
+}

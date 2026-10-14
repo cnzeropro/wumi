@@ -14,6 +14,10 @@ interface CurrencyDao {
     @Query("SELECT * FROM currencies WHERE code = :code AND deletedAt IS NULL")
     suspend fun getByCode(code: String): CurrencyEntity?
 
+    /** 全行读取（含软删墓碑）：同步合并与 outbox 消费都需要当前行全量，不能被 deletedAt 过滤。 */
+    @Query("SELECT * FROM currencies WHERE code = :code")
+    suspend fun getByCodeAny(code: String): CurrencyEntity?
+
     @Upsert
     suspend fun upsertAll(list: List<CurrencyEntity>)
 

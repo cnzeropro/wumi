@@ -83,6 +83,28 @@ class MergeEngineTest {
     }
 
     @Test
+    fun same_device_within_skew_newer_version_wins_regardless_of_order() {
+        // T7 审查裁决 A：同设备 = 同一编辑流，带内不再比 deviceId（自己不可能比自己大），
+        // 改比 updatedAt——V2 胜 V1 且不随传入顺序翻转（消灭边界 (a) 的顺序依赖）
+        val v1 = row(updatedAt = base, deviceId = "dev-a")
+        val v2 = row(updatedAt = base + 5_000L, deviceId = "dev-a") // 带内 5s
+        assertEquals(v2, MergeEngine.merge(v1, v2)) // 正序：旧 local + 新 remote → 新胜
+        assertEquals(v2, MergeEngine.merge(v2, v1)) // 逆序：新 local + 旧 remote → 旧不翻盘
+    }
+
+    @Test
+    fun same_device_tombstone_resolves_by_recency() {
+        // 同设备墓碑同样走时间序：新墓碑胜、旧墓碑败，与传入顺序无关
+        val live = row(updatedAt = base + 5_000L, deviceId = "dev-a")
+        val newerTomb = row(updatedAt = base + 6_000L, deletedAt = base + 6_000L, deviceId = "dev-a")
+        assertNull(MergeEngine.merge(live, newerTomb)) // 正序：新墓碑删除本地行
+        assertEquals(newerTomb, MergeEngine.merge(newerTomb, live)) // 逆序：墓碑守住，活行不复活
+        // 旧墓碑不豁免：更新的活行胜出
+        val newerLive = row(updatedAt = base + 7_000L, deviceId = "dev-a")
+        assertEquals(newerLive, MergeEngine.merge(newerTomb, newerLive))
+    }
+
+    @Test
     fun local_null_remote_tombstone_yields_null() {
         // 本地无行 + 远端存活 → 插入远端
         val liveRemote = row(updatedAt = base, deviceId = "dev-b")
