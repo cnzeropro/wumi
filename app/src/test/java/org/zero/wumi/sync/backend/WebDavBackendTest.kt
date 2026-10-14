@@ -1,0 +1,223 @@
+package org.zero.wumi.sync.backend
+
+import android.app.Application
+import java.io.IOException
+import java.util.Base64
+import kotlinx.coroutines.test.runTest
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.After
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+/**
+ * WebDavBackend 的 MockWebServer 契约测试：请求形态（方法/头/体）与状态码映射逐项钉住。
+ *
+ * 用 Robolectric 跑：PROPFIND 的 XmlPullParserFactory 实现类（KXmlParser）只在 Robolectric
+ * 沙箱内可用（mockable android.jar 无实现）；MockWebServer 走真实 localhost 套接字，两者兼容。
+ * baseUrl 注入 `/dav` 路径前缀，同步钉住「拼接」与「list href 剥前缀」两侧行为。
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+class WebDavBackendTest {
+    private lateinit var server: MockWebServer
+    private lateinit var backend: WebDavBackend
+
+    @Before
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+        backend = WebDavBackend(server.url("/dav").toString(), "user", "pass")
+    }
+
+    @After
+    fun tearDown() {
+        server.shutdown()
+    }
+
+    @Test
+    fun get_200_returns_body_and_etag_with_basic_auth() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody("cipher").setHeader("ETag", "\"abc\""),
+        )
+
+        val file = backend.get("/wumi/manifest.json.enc")
+        assertNotNull(file)
+        // ByteArray 等值须 assertArrayEquals（data class 对数组只比引用，同 InMemoryWebDavTest 踩坑）
+        assertArrayEquals("cipher".toByteArray(), file!!.bytes)
+        assertEquals("\"abc\"", file.etag)
+
+        val request = server.takeRequest()
+        assertEquals("GET", request.method)
+        assertEquals("/dav/wumi/manifest.json.enc", request.path)
+        assertEquals(BASIC_AUTH, request.getHeader("Authorization"))
+    }
+
+    @Test
+    fun get_404_returns_null() = runTest {
+        server.enqueue(MockResponse().setResponseCode(404))
+        assertNull(backend.get("/wumi/absent.enc"))
+    }
+
+    @Test
+    fun get_unexpected_status_throws_io_exception() = runTest {
+        server.enqueue(MockResponse().setResponseCode(500))
+        assertThrows<IOException> { backend.get("/wumi/m.enc") }
+    }
+
+    @Test
+    fun put_if_match_sends_header_and_ok_carries_new_etag() = runTest {
+        server.enqueue(MockResponse().setResponseCode(204).setHeader("ETag", "\"v2\""))
+
+        val result = backend.put("/wumi/manifest.json.enc", byteArrayOf(1, 2, 3), "\"v1\"")
+        assertEquals(PutResult.Ok("\"v2\""), result)
+
+        val request = server.takeRequest()
+        assertEquals("PUT", request.method)
+        assertEquals("\"v1\"", request.getHeader("If-Match"))
+        assertArrayEquals(byteArrayOf(1, 2, 3), request.body.readByteArray())
+
+        // plain PUT（ifMatch=null）不得携带任何前置条件头
+        server.enqueue(MockResponse().setResponseCode(204).setHeader("ETag", "\"v3\""))
+        backend.put("/wumi/manifest.json.enc", byteArrayOf(4), null)
+        val plain = server.takeRequest()
+        assertNull(plain.getHeader("If-Match"))
+        assertNull(plain.getHeader("If-None-Match"))
+    }
+
+    @Test
+    fun put_412_maps_to_conflict() = runTest {
+        server.enqueue(MockResponse().setResponseCode(412))
+        assertEquals(PutResult.Conflict, backend.put("/wumi/m.enc", byteArrayOf(1), "\"stale\""))
+        assertEquals("\"stale\"", server.takeRequest().getHeader("If-Match"))
+    }
+
+    @Test
+    fun put_create_only_sends_if_none_match_star_and_etag_falls_back() = runTest {
+        // 201 且响应无 ETag 头 → Ok，etag 退化为非空本地值（服务端弱 ETag 支持的降级路径）
+        server.enqueue(MockResponse().setResponseCode(201))
+
+        val result = backend.put("/wumi/manifest.json.enc", byteArrayOf(1), SyncBackend.IF_NONE_MATCH_CREATE)
+        assertTrue(result is PutResult.Ok)
+        assertTrue((result as PutResult.Ok).etag.isNotEmpty())
+
+        val request = server.takeRequest()
+        assertEquals("*", request.getHeader("If-None-Match"))
+        assertNull(request.getHeader("If-Match"))
+    }
+
+    @Test
+    fun list_propfind_parses_mixed_prefix_xml_and_filters_self_and_dirs() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(207).setBody(MULTISTATUS).setHeader("Content-Type", "application/xml; charset=utf-8"),
+        )
+
+        val files = backend.list("/wumi/")
+        // 自身（/dav/wumi/）与子目录占位（/dav/wumi/sub/）被过滤，path 已剥 baseUrl 路径前缀、可直接回传 get/put
+        assertEquals(listOf("/wumi/manifest.json.enc", "/wumi/ops/0001.json"), files.map { it.path })
+        assertEquals("\"aaa111\"", files[0].etag)
+        assertEquals(128L, files[0].size)
+        assertEquals("\"bbb222\"", files[1].etag)
+        assertEquals(64L, files[1].size)
+
+        val request = server.takeRequest()
+        assertEquals("PROPFIND", request.method)
+        assertEquals("/dav/wumi/", request.path)
+        assertEquals("1", request.getHeader("Depth"))
+        assertTrue(request.body.readUtf8().contains("getetag"))
+    }
+
+    @Test
+    fun list_non_207_throws_io_exception() = runTest {
+        server.enqueue(MockResponse().setResponseCode(500))
+        assertThrows<IOException> { backend.list("/wumi/") }
+    }
+
+    @Test
+    fun mkdir_is_idempotent_across_201_and_405() = runTest {
+        server.enqueue(MockResponse().setResponseCode(201))
+        server.enqueue(MockResponse().setResponseCode(405)) // 已存在 → 正常返回不抛
+        backend.mkdir("/wumi")
+        backend.mkdir("/wumi")
+
+        val first = server.takeRequest()
+        assertEquals("MKCOL", first.method)
+        assertEquals("/dav/wumi", first.path)
+        assertEquals("MKCOL", server.takeRequest().method)
+    }
+
+    @Test
+    fun default_client_timeouts_are_15s_connect_30s_read() {
+        val client = WebDavBackend.defaultClient("user", "pass")
+        assertEquals(15_000, client.connectTimeoutMillis)
+        assertEquals(30_000, client.readTimeoutMillis)
+    }
+
+    private val BASIC_AUTH: String
+        get() = "Basic " + Base64.getEncoder().encodeToString("user:pass".toByteArray())
+
+    /** 207 假 multistatus：`D:` / `d:` / 无前缀三种命名空间写法混排 + 自身条目 + 子目录占位。 */
+    private val MULTISTATUS: String
+        get() = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response>
+                <D:href>/dav/wumi/</D:href>
+                <D:propstat>
+                  <D:prop>
+                    <D:resourcetype><D:collection/></D:resourcetype>
+                  </D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+              </D:response>
+              <D:response>
+                <D:href>/dav/wumi/manifest.json.enc</D:href>
+                <D:propstat>
+                  <D:prop>
+                    <D:getetag>&quot;aaa111&quot;</D:getetag>
+                    <D:getcontentlength>128</D:getcontentlength>
+                  </D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+              </D:response>
+              <d:response xmlns:d="DAV:">
+                <d:href>/dav/wumi/ops/0001.json</d:href>
+                <d:propstat>
+                  <d:prop>
+                    <d:getetag>"bbb222"</d:getetag>
+                    <d:getcontentlength>64</d:getcontentlength>
+                  </d:prop>
+                  <d:status>HTTP/1.1 200 OK</d:status>
+                </d:propstat>
+              </d:response>
+              <response xmlns="DAV:">
+                <href>/dav/wumi/sub/</href>
+                <propstat>
+                  <prop>
+                    <resourcetype><collection/></resourcetype>
+                  </prop>
+                  <status>HTTP/1.1 200 OK</status>
+                </propstat>
+              </response>
+            </D:multistatus>
+        """.trimIndent()
+
+    /** JUnit4 无 assertThrows（kotlin.test 未引入），局部最小实现（同 InMemoryWebDavTest）。 */
+    private inline fun <reified T : Throwable> assertThrows(block: () -> Unit) {
+        try {
+            block()
+        } catch (e: Throwable) {
+            if (e is T) return
+            throw e
+        }
+        throw AssertionError("expected ${T::class.java.simpleName} but nothing was thrown")
+    }
+}

@@ -1,0 +1,213 @@
+package org.zero.wumi.sync.backend
+
+import java.io.IOException
+import java.io.StringReader
+import java.net.URI
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.Credentials
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserFactory
+
+/**
+ * WebDAV 存储后端（OkHttp 同步调用）：[SyncBackend] 的生产实现，坚果云等标准 WebDAV 服务直接接入。
+ *
+ * 源码无 Android 依赖（JVM 可测）：PROPFIND 的 XML 用 org.xmlpull 拉式解析（Android 内置；
+ * JVM 单测在 Robolectric 沙箱内取 KXmlParser 实现）；网络阻塞经 `Dispatchers.IO` 包裹。
+ *
+ * - 路径拼接：`baseUrl.trimEnd('/') + path`（path 恒以 `/` 开头；密文文件名 ASCII 安全，不做 URL 编码）。
+ * - [list] 返回的 [RemoteFile.path] 已剥去 baseUrl 的路径前缀（如 `/dav`），可直接回传 get/put；
+ *   仅返回直接子文件——自身条目与以 `/` 结尾的子目录占位被过滤（同步模型是扁平文件集，无目录遍历需求）。
+ * - ETag 降级：响应缺 `ETag` 头时以本地时间戳充数（CAS 退化为尽力而为，不阻塞同步主流程），
+ *   供真服务（如坚果云）实测核对后调整。
+ *
+ * @param baseUrl 服务根地址（可含路径，如 `https://dav.jianguoyun.com/dav`）
+ * @param user Basic Auth 用户名
+ * @param pass Basic Auth 密码（应用密码）
+ * @param client 注入的 HTTP 客户端（测试可换 base url/超时）；默认 15s 连接、30s 读取超时 + Basic Auth 拦截器
+ */
+class WebDavBackend(
+    private val baseUrl: String,
+    user: String,
+    pass: String,
+    private val client: OkHttpClient = defaultClient(user, pass),
+) : SyncBackend {
+
+    /** baseUrl 的路径前缀（如 `/dav`，裸域名则为空串）：list 的 href 剥去它得到接口约定的绝对路径。 */
+    private val basePath: String = URI(baseUrl).path.trimEnd('/')
+
+    override suspend fun get(path: String): FileWithEtag? = withContext(Dispatchers.IO) {
+        val request = Request.Builder().url(url(path)).get().build()
+        exec(request) { response ->
+            when (response.code) {
+                200 -> FileWithEtag(response.body?.bytes() ?: ByteArray(0), response.header("ETag") ?: localEtag())
+                404 -> null
+                else -> throw IOException("GET $path unexpected status ${response.code}")
+            }
+        }
+    }
+
+    override suspend fun put(path: String, bytes: ByteArray, ifMatch: String?): PutResult =
+        withContext(Dispatchers.IO) {
+            val builder = Request.Builder()
+                .url(url(path))
+                .put(bytes.toRequestBody(OCTET_STREAM))
+            when (ifMatch) {
+                SyncBackend.IF_NONE_MATCH_CREATE -> builder.header("If-None-Match", "*")
+                null -> Unit // plain PUT：不带任何前置条件头
+                else -> builder.header("If-Match", ifMatch)
+            }
+            exec(builder.build()) { response ->
+                when (response.code) {
+                    201, 204 -> PutResult.Ok(response.header("ETag") ?: localEtag())
+                    412 -> PutResult.Conflict
+                    else -> throw IOException("PUT $path unexpected status ${response.code}")
+                }
+            }
+        }
+
+    override suspend fun list(path: String): List<RemoteFile> = withContext(Dispatchers.IO) {
+        // PROPFIND 目标是集合本身：目录语义按尾 `/` 规范化
+        val dirPath = if (path.endsWith("/")) path else "$path/"
+        val request = Request.Builder()
+            .url(url(dirPath))
+            .header("Depth", "1")
+            .method("PROPFIND", PROPFIND_BODY.toRequestBody(XML_MEDIA_TYPE))
+            .build()
+        exec(request) { response ->
+            if (response.code != 207) {
+                throw IOException("PROPFIND $dirPath unexpected status ${response.code}")
+            }
+            // 自身 href 以解码后的请求路径比对（服务器可能原样回显带百分号编码的 href）
+            val selfPath = URI(request.url.encodedPath).path
+            parseMultistatus(response.body?.string() ?: "", selfPath)
+        }
+    }
+
+    override suspend fun mkdir(path: String) {
+        withContext(Dispatchers.IO) {
+            val request = Request.Builder()
+                .url(url(path))
+                .method("MKCOL", ByteArray(0).toRequestBody(OCTET_STREAM))
+                .build()
+            exec(request) { response ->
+                when (response.code) {
+                    201, 405 -> Unit // 405：已存在，幂等语义
+                    else -> throw IOException("MKCOL $path unexpected status ${response.code}")
+                }
+            }
+        }
+    }
+
+    /**
+     * 解析 207 multistatus：命名空间感知下按 localName 匹配，天然兼容 `D:`/`d:`/无前缀写法；
+     * 过滤自身条目与以 `/` 结尾的子目录占位，仅保留直接子文件。
+     */
+    private fun parseMultistatus(xml: String, selfPath: String): List<RemoteFile> {
+        val parser = XmlPullParserFactory.newInstance()
+            .apply { isNamespaceAware = true }
+            .newPullParser()
+        parser.setInput(StringReader(xml))
+        val files = mutableListOf<RemoteFile>()
+        var href: String? = null
+        var etag = ""
+        var size = 0L
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            when (event) {
+                XmlPullParser.START_TAG -> when (parser.name) {
+                    "response" -> { href = null; etag = ""; size = 0L }
+                    "href" -> href = parser.readText()
+                    "getetag" -> etag = parser.readText().trim()
+                    "getcontentlength" -> size = parser.readText().trim().toLongOrNull() ?: 0L
+                }
+                XmlPullParser.END_TAG ->
+                    if (parser.name == "response") {
+                        val path = href?.let { remotePath(it) }
+                        if (path != null && path != selfPath && !path.endsWith("/")) {
+                            files += RemoteFile(path, etag, size)
+                        }
+                    }
+            }
+            event = parser.next()
+        }
+        return files
+    }
+
+    /** href → 接口约定的绝对路径：百分号解码（绝对 URL 也取其 path）+ 剥 baseUrl 路径前缀；畸形 href 按原文处理。 */
+    private fun remotePath(href: String): String {
+        val decoded = try {
+            URI(href).path ?: href
+        } catch (_: Exception) {
+            href
+        }
+        return when {
+            basePath.isEmpty() -> decoded
+            decoded.startsWith("$basePath/") -> decoded.substring(basePath.length)
+            else -> decoded
+        }
+    }
+
+    /** 取当前 START_TAG 元素的文本并推进到 END_TAG；空元素（如 `<D:getetag/>`）返回空串。 */
+    private fun XmlPullParser.readText(): String {
+        var text = ""
+        if (next() == XmlPullParser.TEXT) {
+            text = this.text ?: ""
+            next()
+        }
+        return text
+    }
+
+    /** 拼接完整 URL：baseUrl 去尾 `/` + path。 */
+    private fun url(path: String): String = baseUrl.trimEnd('/') + path
+
+    /** 同步执行请求并按 [transform] 映射响应；网络层失败（连接/超时/DNS 等）统一包成 [IOException]。 */
+    private fun <T> exec(request: Request, transform: (Response) -> T): T {
+        val response = try {
+            client.newCall(request).execute()
+        } catch (e: Exception) {
+            throw IOException("WebDAV ${request.method} ${request.url} failed", e)
+        }
+        return response.use(transform)
+    }
+
+    companion object {
+        /** PROPFIND 请求体：仅请求 getetag 与 getcontentlength（最小化流量）。 */
+        private val PROPFIND_BODY = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:propfind xmlns:d="DAV:">
+              <d:prop>
+                <d:getetag/>
+                <d:getcontentlength/>
+              </d:prop>
+            </d:propfind>
+        """.trimIndent()
+
+        private val XML_MEDIA_TYPE = "application/xml".toMediaType()
+
+        private val OCTET_STREAM = "application/octet-stream".toMediaType()
+
+        /** 服务端不回 ETag 头时的退化 ETag（本地时间戳）。 */
+        private fun localEtag(): String = "local-${System.currentTimeMillis()}"
+
+        /** 默认 HTTP 客户端：15s 连接 / 30s 读取超时；Basic Auth 拦截器逐请求注入 Authorization 头。 */
+        internal fun defaultClient(user: String, pass: String): OkHttpClient =
+            OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .addInterceptor { chain ->
+                    chain.proceed(
+                        chain.request().newBuilder()
+                            .header("Authorization", Credentials.basic(user, pass))
+                            .build(),
+                    )
+                }
+                .build()
+    }
+}
