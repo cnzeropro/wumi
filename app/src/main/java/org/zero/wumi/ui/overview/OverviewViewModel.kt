@@ -11,10 +11,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
 import org.zero.wumi.data.local.dao.MonthSums
 import org.zero.wumi.data.local.dao.TxWithRefs
 import org.zero.wumi.data.local.entity.TxType
 import org.zero.wumi.data.repo.TransactionRepository
+import org.zero.wumi.sync.engine.SyncEngine
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
@@ -27,17 +29,22 @@ data class DayGroup(val date: LocalDate, val dayTotalMinor: Long, val items: Lis
 /**
  * 明细页 ViewModel：按月订阅交易明细与收支汇总（Room 唯一真相源），
  * 按本地时区将交易时刻归到 LocalDate 分组；月切换即切换订阅区间。
+ * 另代理同步角标数据源与下拉刷新（Task 11）。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class OverviewViewModel @Inject constructor(
     private val txRepo: TransactionRepository,
+    private val engine: SyncEngine,
 ) : ViewModel() {
     private val zone: ZoneId = ZoneId.systemDefault()
     private val _month = MutableStateFlow(YearMonth.now(zone))
 
     /** 当前查看的月份。 */
     val month: StateFlow<YearMonth> = _month.asStateFlow()
+
+    /** 同步状态（角标数据源）：引擎单例状态流直通（手动/自动同步共用一源）。 */
+    val syncState: StateFlow<SyncEngine.SyncUiState> = engine.syncState
 
     /** [m] 的半开区间 [月初 0 点, 次月初 0 点)，与 DAO 的 date >= from AND date < to 口径一致。 */
     private fun monthRange(m: YearMonth): Pair<Long, Long> =
@@ -74,4 +81,9 @@ class OverviewViewModel @Inject constructor(
     fun prevMonth() { _month.value = _month.value.minusMonths(1) }
 
     fun nextMonth() { _month.value = _month.value.plusMonths(1) }
+
+    /** 下拉刷新：已配置才立即同步一次（未配置不打扰）；结果经 [syncState] 反映到角标。 */
+    fun syncNow() {
+        viewModelScope.launch { if (engine.isConfigured()) engine.sync() }
+    }
 }

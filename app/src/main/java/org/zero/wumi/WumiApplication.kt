@@ -3,6 +3,9 @@ package org.zero.wumi
 import android.app.Application
 import android.util.Log
 import androidx.hilt.work.HiltWorkerFactory
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.work.Configuration
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
@@ -13,9 +16,12 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import org.zero.wumi.data.local.dao.SettingDao
 import org.zero.wumi.data.repo.CurrencyRepository
+import org.zero.wumi.sync.engine.SyncEngine
 import org.zero.wumi.work.DailyBackupWorker
 import org.zero.wumi.work.applyAutoSync
+import org.zero.wumi.work.applyPeriodicSync
 import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 
@@ -27,6 +33,12 @@ class WumiApplication : Application(), Configuration.Provider {
 
     @Inject
     lateinit var currencyRepo: CurrencyRepository
+
+    @Inject
+    lateinit var settingDao: SettingDao
+
+    @Inject
+    lateinit var syncEngine: SyncEngine
 
     /** 进程级作用域：启动期一次性注册用，随进程消亡，无需显式取消；未捕获异常仅记日志，不崩进程。 */
     private val appScope = CoroutineScope(
@@ -53,5 +65,15 @@ class WumiApplication : Application(), Configuration.Provider {
         )
         // 每周汇率拉取（v0.2，可关）：异步读开关后入队/取消，不阻塞 onCreate
         appScope.launch { applyAutoSync(this@WumiApplication, currencyRepo) }
+        // 6h 周期同步（v0.3 Task 11）：已配置（syncUrl 非空）才注册，断开即取消——fx 开关同款异步判定
+        appScope.launch { applyPeriodicSync(this@WumiApplication, settingDao) }
+        // 回前台防抖 5s 触发（引擎内再过「outbox 非空且已配置」门禁，未配置用户零打扰）
+        ProcessLifecycleOwner.get().lifecycle.addObserver(
+            LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_START) {
+                    syncEngine.scheduleSyncIfDirty(SyncEngine.FOREGROUND_DEBOUNCE_MS)
+                }
+            },
+        )
     }
 }

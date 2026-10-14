@@ -1,8 +1,10 @@
 package org.zero.wumi.ui.sync
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -19,6 +21,7 @@ import org.zero.wumi.di.KEY_SYNC_URL
 import org.zero.wumi.di.KEY_SYNC_USER
 import org.zero.wumi.sync.crypto.PassStore
 import org.zero.wumi.sync.engine.SyncEngine
+import org.zero.wumi.work.applyPeriodicSync
 import javax.inject.Inject
 
 /**
@@ -46,12 +49,14 @@ data class SyncStatus(
  * 后端不经本类构造——注入的 [SyncEngine] 持后端工厂，每次 sync/testConnection 按
  * settings 现场构造 WebDAV 后端（T8 修复），本类只负责把表单落库再触发引擎。
  * 操作结果经 [message] 单次事件回传 Snackbar；同步失败原因同时驻留 [status] 状态卡。
+ * 保存/断开联动 WorkManager 6h 周期任务（Task 11）：配置存续即注册、断开即取消。
  */
 @HiltViewModel
 class SyncViewModel @Inject constructor(
     private val settingDao: SettingDao,
     private val passStore: PassStore,
     private val engine: SyncEngine,
+    @ApplicationContext private val context: Context,
 ) : ViewModel() {
 
     private val _form = MutableStateFlow(SyncFormState())
@@ -74,18 +79,24 @@ class SyncViewModel @Inject constructor(
     /** 一次性提示（连接/同步结果），由页面 Snackbar 消费。 */
     val message: Flow<String> = _message.receiveAsFlow()
 
+    /** 用户已手动操作（保存/断开）：init 的慢读（挂起在 Room 真实线程）不得再覆盖其结果。 */
+    private var userActed = false
+
     init {
         viewModelScope.launch {
-            _form.value = SyncFormState(
+            val f = SyncFormState(
                 url = settingDao.get(KEY_SYNC_URL).orEmpty(),
                 user = settingDao.get(KEY_SYNC_USER).orEmpty(),
                 appPass = settingDao.get(KEY_SYNC_DAV_PASS).orEmpty(),
                 passStored = passStore.load() != null,
             )
-            _status.value = SyncStatus(
-                configured = _form.value.url.isNotEmpty(),
-                lastSyncAt = settingDao.get(KEY_LAST_SYNC_AT)?.toLongOrNull(),
-            )
+            if (!userActed) {
+                _form.value = f
+                _status.value = SyncStatus(
+                    configured = f.url.isNotEmpty(),
+                    lastSyncAt = settingDao.get(KEY_LAST_SYNC_AT)?.toLongOrNull(),
+                )
+            }
         }
     }
 
@@ -99,6 +110,7 @@ class SyncViewModel @Inject constructor(
      * 刚保存的 settings 现场构造）→ Snackbar 报告可达性。
      */
     fun saveAndTest(): Job = viewModelScope.launch {
+        userActed = true
         val f = _form.value
         if (f.url.isBlank() || f.user.isBlank() || f.appPass.isBlank()) {
             _message.send("请填写服务器地址、账号与应用密码")
@@ -114,6 +126,7 @@ class SyncViewModel @Inject constructor(
                 _form.value = _form.value.copy(pass = "", passStored = true)
             }
             _status.value = _status.value.copy(configured = true)
+            applyPeriodicSync(context, settingDao) // 配置存续 → 6h 周期任务入队（KEEP 幂等）
             _message.send(
                 if (engine.testConnection()) "连接成功" else "连接失败，请检查地址、账号与应用密码",
             )
@@ -151,13 +164,16 @@ class SyncViewModel @Inject constructor(
         }
     }
 
-    /** 断开并清除本机配置：清同步四键 + 忘记口令（云端数据不受影响，UI 确认框已提示）。 */
+    /** 断开并清除本机配置：清同步四键 + 忘记口令 + 取消 6h 周期任务 + 引擎状态复位（角标回隐藏）。 */
     fun disconnect(): Job = viewModelScope.launch {
+        userActed = true
         settingDao.delete(KEY_SYNC_URL)
         settingDao.delete(KEY_SYNC_USER)
         settingDao.delete(KEY_SYNC_DAV_PASS)
         settingDao.delete(KEY_LAST_SYNC_AT)
         passStore.clear()
+        applyPeriodicSync(context, settingDao) // syncUrl 已清 → 周期任务取消
+        engine.resetState()
         _form.value = SyncFormState()
         _status.value = SyncStatus()
         _message.send("已断开同步，云端数据不受影响")

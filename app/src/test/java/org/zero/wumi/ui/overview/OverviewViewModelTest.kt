@@ -25,6 +25,9 @@ import org.zero.wumi.data.local.entity.TransactionEntity
 import org.zero.wumi.data.local.entity.TxSource
 import org.zero.wumi.data.local.entity.TxType
 import org.zero.wumi.data.repo.TransactionRepository
+import org.zero.wumi.sync.backend.InMemoryWebDav
+import org.zero.wumi.sync.crypto.PassStore
+import org.zero.wumi.sync.engine.SyncEngine
 import org.zero.wumi.util.uuid7
 import java.time.YearMonth
 import java.time.ZoneId
@@ -38,12 +41,27 @@ class OverviewViewModelTest {
     private lateinit var db: WumiDatabase
     private lateinit var vm: OverviewViewModel
 
+    /** 口令假存储：绕开 Keystore 设备 API（明细页测试只消费状态流，不发起会话）。 */
+    private class FakePassStore(var pass: CharArray?) : PassStore {
+        override suspend fun save(password: CharArray) {
+            pass = password
+        }
+
+        override suspend fun load(): CharArray? = pass
+
+        override suspend fun clear() {
+            pass = null
+        }
+    }
+
     @Before
     fun setup() {
         Dispatchers.setMain(dispatcher)
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         db = Room.inMemoryDatabaseBuilder(ctx, WumiDatabase::class.java).allowMainThreadQueries().build()
-        vm = OverviewViewModel(TransactionRepository(db, db.transactionDao(), db.outboxDao(), "dev-test"))
+        // 引擎不装配 scope/settings（Task 11 可选参数）：本测试不触发同步，只读状态流默认值
+        val engine = SyncEngine(db, { InMemoryWebDav() }, FakePassStore(null), "dev-test")
+        vm = OverviewViewModel(TransactionRepository(db, db.transactionDao(), db.outboxDao(), "dev-test"), engine)
     }
 
     @After

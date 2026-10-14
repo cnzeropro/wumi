@@ -5,6 +5,7 @@ import org.zero.wumi.data.local.WumiDatabase
 import org.zero.wumi.data.local.entity.AccountEntity
 import org.zero.wumi.data.local.entity.OutboxEntity
 import org.zero.wumi.di.DeviceId
+import org.zero.wumi.sync.engine.SyncEngine
 import org.zero.wumi.util.uuid7
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -14,6 +15,8 @@ import javax.inject.Singleton
 class AccountRepository @Inject constructor(
     private val db: WumiDatabase,
     @DeviceId private val deviceId: String,
+    /** 写入尾部触发 30s 防抖同步；可空默认仅为兼容旧测试直构造（生产由 Hilt 注入引擎单例）。 */
+    private val syncEngine: SyncEngine? = null,
 ) {
     fun observeAll() = db.accountDao().observeAll()
 
@@ -37,6 +40,7 @@ class AccountRepository @Inject constructor(
             db.accountDao().upsert(e)
             db.outboxDao().enqueue(OutboxEntity(entityType = "account", recordId = e.id, queuedAt = now))
         }
+        syncEngine?.scheduleSyncIfDirty()
     }
 
     /**
@@ -56,6 +60,7 @@ class AccountRepository @Inject constructor(
             }
             db.outboxDao().enqueue(OutboxEntity(entityType = "account", recordId = id, queuedAt = now))
         }
+        syncEngine?.scheduleSyncIfDirty()
         return if (archived) "archived" else "deleted"
     }
 }

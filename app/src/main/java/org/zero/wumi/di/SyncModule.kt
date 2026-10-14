@@ -1,9 +1,14 @@
 package org.zero.wumi.di
 
+import android.util.Log
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import org.zero.wumi.data.local.WumiDatabase
 import org.zero.wumi.data.local.dao.SettingDao
 import org.zero.wumi.sync.backend.WebDavBackend
@@ -38,6 +43,18 @@ object SyncModule {
     fun passStore(settingDao: SettingDao): PassStore = AndroidPassStore(settingDao)
 
     /**
+     * 进程级协程作用域（Task 11）：同步引擎的防抖调度与状态流初始化驻留其间，随进程消亡。
+     * 与 WumiApplication.appScope 区分用途——后者只管启动期一次性注册；未捕获异常仅记日志不崩进程。
+     */
+    @Provides
+    @Singleton
+    @ApplicationScope
+    fun applicationScope(): CoroutineScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Default +
+            CoroutineExceptionHandler { _, e -> Log.e("AppScope", "uncaught in application scope", e) },
+    )
+
+    /**
      * 同步引擎（单例，**不绑定后端**）：WebDAV 后端由引擎的后端工厂在每次
      * sync/testConnection 时按 settings **现场构造**（T8 审查 Important 2 修复——原先的
      * `@Singleton` backend 在进程启动时冻结 settings 快照，设置页保存新配置后旧凭据
@@ -45,6 +62,9 @@ object SyncModule {
      *
      * 未配置时三值为空串——构造不失败（无网络 I/O），首次 sync/testConnection 才报
      * 不可达；UI 侧（T10）以配置完整性门禁入口。
+     *
+     * scope/settings 装配（Task 11）：引擎即状态流与防抖调度的宿主（@Singleton 保证全局
+     * 唯一，不另设 SyncStatusHolder）；settings 直读最近同步时间与配置门禁。
      */
     @Provides
     @Singleton
@@ -53,6 +73,7 @@ object SyncModule {
         passStore: PassStore,
         @DeviceId deviceId: String,
         settingDao: SettingDao,
+        @ApplicationScope scope: CoroutineScope,
     ): SyncEngine = SyncEngine(
         db,
         backendFactory = {
@@ -64,5 +85,7 @@ object SyncModule {
         },
         passStore = passStore,
         deviceId = deviceId,
+        scope = scope,
+        settings = settingDao,
     )
 }

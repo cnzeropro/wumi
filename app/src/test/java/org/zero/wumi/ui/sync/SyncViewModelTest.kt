@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.testing.WorkManagerTestInitHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
@@ -39,6 +40,7 @@ import org.zero.wumi.sync.engine.SyncEngine
  * in-memory db + 假 PassStore（绕开 Keystore）+ 假后端（InMemoryWebDav，故障注入连接失败）；
  * SyncEngine 的后端工厂在测试里直接给内存实现——「按 settings 现场构造」的生产装配在
  * SyncModule（工厂读库时机即修复点，Hilt 装配不属单测范围）。
+ * Task 11 起保存/断开联动 WorkManager 周期任务，测试里用 work-testing 初始化实例承接。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -67,6 +69,7 @@ class SyncViewModelTest {
     fun setup() {
         Dispatchers.setMain(dispatcher)
         val context = ApplicationProvider.getApplicationContext<Context>()
+        WorkManagerTestInitHelper.initializeTestWorkManager(context) // 承接保存/断开的周期任务联动
         db = Room.inMemoryDatabaseBuilder(context, WumiDatabase::class.java).allowMainThreadQueries().build()
         passStore = FakePassStore(null)
         backend = InMemoryWebDav()
@@ -83,6 +86,7 @@ class SyncViewModelTest {
         settingDao = db.settingDao(),
         passStore = passStore,
         engine = SyncEngine(db, { backend }, passStore, "dev-test"),
+        context = ApplicationProvider.getApplicationContext(),
     )
 
     /** 表单已填的完整配置（含加密口令）。 */

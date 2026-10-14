@@ -12,6 +12,7 @@ import org.zero.wumi.data.local.entity.OutboxEntity
 import org.zero.wumi.data.local.entity.TransactionEntity
 import org.zero.wumi.data.local.entity.TxType
 import org.zero.wumi.di.DeviceId
+import org.zero.wumi.sync.engine.SyncEngine
 import org.zero.wumi.util.FxConverter
 import org.zero.wumi.util.uuid7
 import javax.inject.Inject
@@ -27,6 +28,8 @@ class TransactionRepository @Inject constructor(
     private val txDao: TransactionDao,
     private val outboxDao: OutboxDao,
     @DeviceId private val deviceId: String,
+    /** 写入尾部触发 30s 防抖同步；可空默认仅为兼容旧测试直构造（生产由 Hilt 注入引擎单例）。 */
+    private val syncEngine: SyncEngine? = null,
 ) {
     fun observeRange(from: Long, to: Long): Flow<List<TxWithRefs>> = txDao.observeRange(from, to)
 
@@ -113,6 +116,7 @@ class TransactionRepository @Inject constructor(
             )
             outboxDao.enqueue(OutboxEntity(entityType = "transaction", recordId = id, queuedAt = now))
         }
+        syncEngine?.scheduleSyncIfDirty()
     }
 
     /** 软删除（写墓碑）并入队 outbox，同一事务。 */
@@ -122,6 +126,7 @@ class TransactionRepository @Inject constructor(
             txDao.softDelete(id, now, deviceId)
             outboxDao.enqueue(OutboxEntity(entityType = "transaction", recordId = id, queuedAt = now))
         }
+        syncEngine?.scheduleSyncIfDirty()
     }
 
     /** 三类交易统一入口：生成 UUIDv7、同事务写交易表与 outbox，返回新交易 id。 */
@@ -158,6 +163,7 @@ class TransactionRepository @Inject constructor(
             txDao.insert(tx)
             outboxDao.enqueue(OutboxEntity(entityType = "transaction", recordId = tx.id, queuedAt = now))
         }
+        syncEngine?.scheduleSyncIfDirty()
         return tx.id
     }
 }

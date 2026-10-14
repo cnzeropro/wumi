@@ -5,6 +5,7 @@ import org.zero.wumi.data.local.WumiDatabase
 import org.zero.wumi.data.local.entity.CategoryEntity
 import org.zero.wumi.data.local.entity.OutboxEntity
 import org.zero.wumi.di.DeviceId
+import org.zero.wumi.sync.engine.SyncEngine
 import org.zero.wumi.util.uuid7
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -14,6 +15,8 @@ import javax.inject.Singleton
 class CategoryRepository @Inject constructor(
     private val db: WumiDatabase,
     @DeviceId private val deviceId: String,
+    /** 写入尾部触发 30s 防抖同步；可空默认仅为兼容旧测试直构造（生产由 Hilt 注入引擎单例）。 */
+    private val syncEngine: SyncEngine? = null,
 ) {
     fun observeAll() = db.categoryDao().observeAll()
 
@@ -29,6 +32,7 @@ class CategoryRepository @Inject constructor(
             db.categoryDao().upsert(e)
             db.outboxDao().enqueue(OutboxEntity(entityType = "category", recordId = e.id, queuedAt = now))
         }
+        syncEngine?.scheduleSyncIfDirty()
     }
 
     /** 归档分类（写 archivedAt，保留历史交易引用），入队 outbox 同事务。 */
@@ -38,5 +42,6 @@ class CategoryRepository @Inject constructor(
             db.categoryDao().upsert(db.categoryDao().getById(id)!!.copy(archivedAt = now, updatedAt = now, deviceId = deviceId))
             db.outboxDao().enqueue(OutboxEntity(entityType = "category", recordId = id, queuedAt = now))
         }
+        syncEngine?.scheduleSyncIfDirty()
     }
 }

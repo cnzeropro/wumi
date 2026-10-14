@@ -3,16 +3,29 @@ package org.zero.wumi.sync.engine
 import androidx.room.withTransaction
 import java.io.IOException
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import org.zero.wumi.data.local.WumiDatabase
+import org.zero.wumi.data.local.dao.SettingDao
 import org.zero.wumi.data.local.entity.OutboxEntity
+import org.zero.wumi.data.local.entity.SettingEntity
 import org.zero.wumi.data.local.entity.SyncMeta
+import org.zero.wumi.di.ApplicationScope
 import org.zero.wumi.di.DeviceId
+import org.zero.wumi.di.KEY_LAST_SYNC_AT
+import org.zero.wumi.di.KEY_SYNC_URL
 import org.zero.wumi.sync.backend.PutResult
 import org.zero.wumi.sync.backend.RemoteFile
 import org.zero.wumi.sync.backend.SyncBackend
@@ -64,6 +77,9 @@ private data class Snapshot(val entities: List<OpEntity>)
  * @param passStore 口令存取（Keystore 加密，见 [PassStore]）
  * @param deviceId 本机设备标识（LWW 决胜与水位注册键）
  * @param clock 时钟注入（快照命名；测试可控）
+ * @param scope 防抖调度作用域（@ApplicationScope 进程级单例）；null = 未装配（旧测试直构造），
+ *   自动触发为无操作、状态流仅承载手动 sync 的相位
+ * @param settings 键值存取（最近同步时间读写 + 已配置门禁）；null 同上
  */
 class SyncEngine(
     private val db: WumiDatabase,
@@ -71,6 +87,8 @@ class SyncEngine(
     private val passStore: PassStore,
     @DeviceId private val deviceId: String,
     private val clock: () -> Long = System::currentTimeMillis,
+    @ApplicationScope private val scope: CoroutineScope? = null,
+    private val settings: SettingDao? = null,
 ) {
 
     /** 会话结果：成功 / 失败（中文原因，直供 UI） / 离线（网络层失败，静默待补同步）。 */
@@ -83,12 +101,109 @@ class SyncEngine(
     }
 
     /**
+     * 同步状态（明细页角标 / 设置页共享数据源，Task 11）：引擎为 @Singleton 单例，
+     * 状态流随引擎驻留进程全局，不另设 SyncStatusHolder。
+     *
+     * @param phase 当前相位；IDLE 不出角标（未配置用户零打扰）
+     * @param lastOkAt 最近一次成功同步的时间戳（epochMillis；初始从 settings `lastSyncAt` 回填）
+     * @param reason FAILED 时的中文原因（直供 UI）
+     */
+    data class SyncUiState(
+        val phase: Phase = Phase.IDLE,
+        val lastOkAt: Long? = null,
+        val reason: String? = null,
+    )
+
+    /** 同步相位：IDLE 未动（未配置或会话之间）/ SYNCING 会话中 / OK·OFFLINE·FAILED 终态。 */
+    enum class Phase { IDLE, SYNCING, OK, OFFLINE, FAILED }
+
+    private val _syncState = MutableStateFlow(SyncUiState())
+
+    /** 同步状态流（角标数据源；手动/自动同步共用）。 */
+    val syncState: StateFlow<SyncUiState> = _syncState.asStateFlow()
+
+    /** 防抖排期在途标志：true = 已有窗口未到点（新请求合并，不另起排期）。 */
+    private val scheduled = AtomicBoolean(false)
+
+    /** 自动触发的会话在途标志：防止防抖会话与另一会话并发撞 manifest 乐观锁。 */
+    private val syncing = AtomicBoolean(false)
+
+    init {
+        // 设置页历史写过的 lastSyncAt 异步回填状态（构造不做 I/O）；未装配 scope/settings 时跳过
+        if (scope != null && settings != null) {
+            scope.launch {
+                settings.get(KEY_LAST_SYNC_AT)?.toLongOrNull()?.let { last ->
+                    _syncState.value = _syncState.value.copy(lastOkAt = last)
+                }
+            }
+        }
+    }
+
+    /**
      * 执行一次完整同步会话（幂等：重复执行收敛到同一终态）。
      *
      * 失败语义：口令未配置/错误 → [SyncResult.Failed]；网络层（IOException）→ [SyncResult.Offline]；
      * 分片损坏（GCM 失败/JSON 畸形）→ 跳过该片继续，不致整体失败（spec §5）。
+     *
+     * 状态流（Task 11）：进入即置 SYNCING；终态落 OK（同时把最近同步时间写回 settings，
+     * 自动触发场景的唯一定期落点，设置页/角标共享）/ OFFLINE / FAILED+reason；取消则回 IDLE。
      */
     suspend fun sync(): SyncResult {
+        _syncState.value = _syncState.value.copy(phase = Phase.SYNCING, reason = null)
+        val result = try {
+            doSync()
+        } catch (e: CancellationException) {
+            _syncState.value = _syncState.value.copy(phase = Phase.IDLE)
+            throw e
+        }
+        when (result) {
+            is SyncResult.Success -> {
+                val now = clock()
+                settings?.put(SettingEntity(KEY_LAST_SYNC_AT, now.toString()))
+                _syncState.value = SyncUiState(Phase.OK, lastOkAt = now, reason = null)
+            }
+            SyncResult.Offline -> _syncState.value = _syncState.value.copy(phase = Phase.OFFLINE)
+            is SyncResult.Failed -> _syncState.value = _syncState.value.copy(phase = Phase.FAILED, reason = result.reason)
+        }
+        return result
+    }
+
+    /**
+     * 脏触发防抖调度（业务写入 30s / 回前台 5s 共用入口）：防抖窗口内的新请求合并为一次
+     * （同一时刻只有一个排期任务）；到点后过三道门禁——已有会话在途不并发（outbox 残留由
+     * 下个触发点补推）、outbox 为空不触发、未配置不触发——通过才真正 [sync]。
+     *
+     * @param debounceMs 防抖窗口：业务写入用默认 [WRITE_DEBOUNCE_MS]，回前台用 [FOREGROUND_DEBOUNCE_MS]
+     * @return 排期任务；合并进既有窗口或未装配 scope 时为 null
+     */
+    fun scheduleSyncIfDirty(debounceMs: Long = WRITE_DEBOUNCE_MS): Job? {
+        val s = scope ?: return null
+        if (!scheduled.compareAndSet(false, true)) return null // 已在防抖窗口：合并请求
+        return s.launch {
+            try {
+                delay(debounceMs)
+            } finally {
+                scheduled.set(false)
+            }
+            if (!syncing.compareAndSet(false, true)) return@launch
+            try {
+                if (db.outboxDao().pending().isNotEmpty() && isConfigured()) sync()
+            } finally {
+                syncing.set(false)
+            }
+        }
+    }
+
+    /** 同步是否已配置（syncUrl 非空）：自动触发与下拉刷新的统一门禁；未装配 settings 视为未配置。 */
+    suspend fun isConfigured(): Boolean = !settings?.get(KEY_SYNC_URL).isNullOrBlank()
+
+    /** 断开同步后清空状态流（角标回到隐藏态）；lastSyncAt 键由设置页断开流程删除。 */
+    fun resetState() {
+        _syncState.value = SyncUiState()
+    }
+
+    /** 会话执行与异常→结果映射（状态流包装见 [sync]；语义与拆分前完全一致）。 */
+    private suspend fun doSync(): SyncResult {
         val pass = passStore.load() ?: return SyncResult.Failed("未配置加密口令")
         return try {
             runSession(backendFactory(), pass)
@@ -395,6 +510,12 @@ class SyncEngine(
         const val ROOT = "/wumi"
 
         const val MANIFEST_PATH = "$ROOT/manifest.json.enc"
+
+        /** 写入触发防抖窗口（Task 11：30s 内连续写入合并为一次同步）。 */
+        const val WRITE_DEBOUNCE_MS = 30_000L
+
+        /** 回前台触发防抖窗口（5s，避开切回应用的瞬时连发）。 */
+        const val FOREGROUND_DEBOUNCE_MS = 5_000L
 
         const val OPS_DIR = "$ROOT/ops"
 

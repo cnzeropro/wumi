@@ -21,7 +21,12 @@ import org.zero.wumi.ui.sync.SyncScreen
 @Composable
 fun WumiNavHost(nav: NavHostController) {
     NavHost(navController = nav, startDestination = Routes.OVERVIEW) {
-        composable(Routes.OVERVIEW) { OverviewScreen(onOpenTx = { id -> nav.navigate(Routes.txEdit(id)) }) }
+        composable(Routes.OVERVIEW) {
+            OverviewScreen(
+                onOpenTx = { id -> nav.navigate(Routes.txEdit(id)) },
+                onOpenSync = { nav.navigate(Routes.SYNC) },
+            )
+        }
         composable(Routes.STATS) { StatsScreen() }
         composable(Routes.BUDGET) { BudgetScreen() }
         composable(Routes.MINE) {
