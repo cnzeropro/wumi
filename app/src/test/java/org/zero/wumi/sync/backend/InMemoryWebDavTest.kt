@@ -59,6 +59,35 @@ class InMemoryWebDavTest {
     }
 
     @Test
+    fun put_create_only_writes_when_target_absent() = runTest {
+        val dav = InMemoryWebDav()
+        // create-only 对不存在目标 → Ok（双设备并发首初始化的安全路径）
+        assertEquals(
+            PutResult.Ok("v1"),
+            dav.put("/wumi/manifest.json.enc", byteArrayOf(1, 2, 3), SyncBackend.IF_NONE_MATCH_CREATE),
+        )
+        val fetched = dav.get("/wumi/manifest.json.enc")
+        assertNotNull(fetched)
+        assertArrayEquals(byteArrayOf(1, 2, 3), fetched!!.bytes)
+    }
+
+    @Test
+    fun put_create_only_conflicts_when_target_exists() = runTest {
+        val dav = InMemoryWebDav()
+        dav.put("/wumi/manifest.json.enc", byteArrayOf(1), null) // 设备 A 先落盘（v1）
+
+        // 设备 B 的 create-only 对已存在目标 → Conflict：并发首初始化竞态下后到者不得清掉先到者（核心断言）
+        assertEquals(
+            PutResult.Conflict,
+            dav.put("/wumi/manifest.json.enc", byteArrayOf(9), SyncBackend.IF_NONE_MATCH_CREATE),
+        )
+        val fetched = dav.get("/wumi/manifest.json.enc")
+        assertNotNull(fetched)
+        assertArrayEquals(byteArrayOf(1), fetched!!.bytes) // A 的内容与版本原封不动
+        assertEquals("v1", fetched.etag)
+    }
+
+    @Test
     fun list_returns_direct_children_only() = runTest {
         val dav = InMemoryWebDav()
         dav.mkdir("/wumi")
@@ -95,6 +124,14 @@ class InMemoryWebDavTest {
         assertThrows<IOException> { dav.put("/wumi/m.enc", byteArrayOf(1), null) }
         assertThrows<IOException> { dav.list("/wumi") }
         assertThrows<IOException> { dav.mkdir("/wumi") }
+    }
+
+    @Test
+    fun server_error_503_fault_throws_io_exception_on_get_and_put() = runTest {
+        val dav = InMemoryWebDav(fault = Fault.ServerError503)
+        // 与 Offline 同走不可用分支，但 spec §9.1 对 503 的处理分支独立——单独钉住防实现合并
+        assertThrows<IOException> { dav.get("/wumi/m.enc") }
+        assertThrows<IOException> { dav.put("/wumi/m.enc", byteArrayOf(1), null) }
     }
 
     @Test

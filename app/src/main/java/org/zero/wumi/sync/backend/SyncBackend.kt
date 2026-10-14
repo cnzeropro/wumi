@@ -10,12 +10,15 @@ data class FileWithEtag(val bytes: ByteArray, val etag: String)
 /** 远端条目（[SyncBackend.list] 返回）：文件带 ETag 与大小；目录条目 etag 为空串、size 为 0。 */
 data class RemoteFile(val path: String, val etag: String, val size: Long)
 
-/** [SyncBackend.put] 结果：Ok 携带写入后的新 ETag；Conflict 表示乐观锁未过、内容未被改动。 */
+/** [SyncBackend.put] 结果：Ok 携带写入后的新 ETag；Conflict 表示前置条件未过、内容未被改动。 */
 sealed class PutResult {
     /** 写入成功，携带服务端分配的新 ETag。 */
     data class Ok(val etag: String) : PutResult()
 
-    /** ifMatch 与服务端当前 ETag 不符（含文件不存在时 ifMatch 非空），写入被拒。 */
+    /**
+     * 前置条件未过，写入被拒且内容未变：
+     * ifMatch 为具体 ETag 时与当前不符（含目标不存在）；或 create-only（[SyncBackend.IF_NONE_MATCH_CREATE]）时目标已存在。
+     */
     data object Conflict : PutResult()
 }
 
@@ -28,6 +31,14 @@ sealed class PutResult {
  * 调用方携读时拿到的 ETag 回写，不符则重读-合并-重写（上限轮数由上层把握）。
  */
 interface SyncBackend {
+    companion object {
+        /**
+         * create-only 信号：传给 [put] 的 ifMatch 表示 `If-None-Match: *`——
+         * 仅当目标不存在时写入，已存在则 [PutResult.Conflict]。
+         */
+        const val IF_NONE_MATCH_CREATE = "*"
+    }
+
     /**
      * 读取文件内容。
      *
@@ -36,10 +47,14 @@ interface SyncBackend {
     suspend fun get(path: String): FileWithEtag?
 
     /**
-     * 写入文件（创建或整体覆盖）。
+     * 前置条件写：
+     * ifMatch=null → 无条件覆盖（plain PUT，仅用于已确认所有权的内容更新）；
+     * ifMatch=[IF_NONE_MATCH_CREATE] → 仅创建（双设备并发首初始化的安全路径）；
+     * ifMatch=具体 ETag → compare-and-swap。
      *
-     * @param ifMatch 乐观锁 precondition：null = 无条件写（首次创建）；非 null 须等于当前 ETag
-     * @return [PutResult.Ok]（携带新 ETag）或 [PutResult.Conflict]（版本不符/无此文件）
+     * 实现必须保证 ifMatch 比对与写入原子（CAS），Conflict 时不得有任何部分写入。
+     *
+     * @return [PutResult.Ok]（携带新 ETag）或 [PutResult.Conflict]（前置条件未过）
      */
     suspend fun put(path: String, bytes: ByteArray, ifMatch: String?): PutResult
 

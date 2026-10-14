@@ -41,8 +41,13 @@ class InMemoryWebDav(var fault: Fault = Fault.None) : SyncBackend {
         requireAvailable()
         yield()
         val current = versions[path]?.get()
-        // 无条件写（ifMatch=null）或版本吻合才放行；文件不存在而 ifMatch 非空同样视为 Conflict
-        if (ifMatch != null && (current == null || "v$current" != ifMatch)) return PutResult.Conflict
+        when {
+            // create-only（If-None-Match: *）：目标已存在 → Conflict，防并发首初始化互清
+            ifMatch == SyncBackend.IF_NONE_MATCH_CREATE ->
+                if (current != null) return PutResult.Conflict
+            // 无条件写（ifMatch=null）或版本吻合才放行；文件不存在而 ifMatch 非空同样视为 Conflict
+            ifMatch != null && (current == null || "v$current" != ifMatch) -> return PutResult.Conflict
+        }
 
         val next = (current ?: 0) + 1
         val stored = bytes.copyOf()
