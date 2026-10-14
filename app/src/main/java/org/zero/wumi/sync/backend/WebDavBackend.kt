@@ -65,7 +65,8 @@ class WebDavBackend(
             }
             exec(builder.build()) { response ->
                 when (response.code) {
-                    201, 204 -> PutResult.Ok(response.header("ETag") ?: localEtag())
+                    // 200：RFC 4918 允许的带回显成功响应（T5 审查 Minor 2）
+                    200, 201, 204 -> PutResult.Ok(response.header("ETag") ?: localEtag())
                     412 -> PutResult.Conflict
                     else -> throw IOException("PUT $path unexpected status ${response.code}")
                 }
@@ -84,8 +85,9 @@ class WebDavBackend(
             if (response.code != 207) {
                 throw IOException("PROPFIND $dirPath unexpected status ${response.code}")
             }
-            // 自身 href 以解码后的请求路径比对（服务器可能原样回显带百分号编码的 href）
-            val selfPath = URI(request.url.encodedPath).path
+            // 自身条目过滤：selfPath 与 parseMultistatus 输出同坐标系（都经 remotePath 剥 basePath），
+            // 否则 basePath 非空时等值分支永不触发（T5 审查 Minor 1）
+            val selfPath = remotePath(request.url.encodedPath)
             parseMultistatus(response.body?.string() ?: "", selfPath)
         }
     }
