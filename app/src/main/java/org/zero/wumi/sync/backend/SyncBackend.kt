@@ -1,0 +1,55 @@
+package org.zero.wumi.sync.backend
+
+/**
+ * 读取结果：内容字节与其当前 ETag（并发版本标识，乐观锁用）。
+ *
+ * Kotlin 数据类对 [ByteArray] 仅比较引用——等值断言须用 `assertArrayEquals` 或 `contentEquals`。
+ */
+data class FileWithEtag(val bytes: ByteArray, val etag: String)
+
+/** 远端条目（[SyncBackend.list] 返回）：文件带 ETag 与大小；目录条目 etag 为空串、size 为 0。 */
+data class RemoteFile(val path: String, val etag: String, val size: Long)
+
+/** [SyncBackend.put] 结果：Ok 携带写入后的新 ETag；Conflict 表示乐观锁未过、内容未被改动。 */
+sealed class PutResult {
+    /** 写入成功，携带服务端分配的新 ETag。 */
+    data class Ok(val etag: String) : PutResult()
+
+    /** ifMatch 与服务端当前 ETag 不符（含文件不存在时 ifMatch 非空），写入被拒。 */
+    data object Conflict : PutResult()
+}
+
+/**
+ * 同步存储后端四原语：以极小接口面隔离具体存储（真实 WebDAV / 内存模拟），供 SyncEngine 驱动。
+ *
+ * 路径约定：以 `/` 开头的绝对路径（如 `/wumi/manifest.json.enc`）；目录即以 `/` 结尾的路径前缀。
+ *
+ * 并发控制：put 的 [PutResult.Ok]/[PutResult.Conflict] 即 HTTP If-Match 乐观锁语义——
+ * 调用方携读时拿到的 ETag 回写，不符则重读-合并-重写（上限轮数由上层把握）。
+ */
+interface SyncBackend {
+    /**
+     * 读取文件内容。
+     *
+     * @return 内容与当前 ETag；null 表示远端不存在（404），不抛异常
+     */
+    suspend fun get(path: String): FileWithEtag?
+
+    /**
+     * 写入文件（创建或整体覆盖）。
+     *
+     * @param ifMatch 乐观锁 precondition：null = 无条件写（首次创建）；非 null 须等于当前 ETag
+     * @return [PutResult.Ok]（携带新 ETag）或 [PutResult.Conflict]（版本不符/无此文件）
+     */
+    suspend fun put(path: String, bytes: ByteArray, ifMatch: String?): PutResult
+
+    /**
+     * 列出 [path] 的直接子项（非递归）：文件与子目录（子目录 path 以 `/` 结尾）。
+     */
+    suspend fun list(path: String): List<RemoteFile>
+
+    /**
+     * 创建目录；幂等——已存在（或因子文件隐式存在）时不报错、不改变任何 ETag。
+     */
+    suspend fun mkdir(path: String)
+}
