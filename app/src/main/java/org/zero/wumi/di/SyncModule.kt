@@ -4,10 +4,8 @@ import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
-import kotlinx.coroutines.runBlocking
 import org.zero.wumi.data.local.WumiDatabase
 import org.zero.wumi.data.local.dao.SettingDao
-import org.zero.wumi.sync.backend.SyncBackend
 import org.zero.wumi.sync.backend.WebDavBackend
 import org.zero.wumi.sync.crypto.AndroidPassStore
 import org.zero.wumi.sync.crypto.PassStore
@@ -27,6 +25,9 @@ const val KEY_SYNC_USER = "syncUser"
  */
 const val KEY_SYNC_DAV_PASS = "syncDavPass"
 
+/** settings 键：最近一次成功同步的时间戳（epochMillis，同步设置页状态卡「上次同步」）。 */
+const val KEY_LAST_SYNC_AT = "lastSyncAt"
+
 /** v0.3 同步组件装配（T3 起，后续任务追加 SyncBackend/SyncEngine 等提供者）。 */
 @Module
 @InstallIn(SingletonComponent::class)
@@ -37,28 +38,31 @@ object SyncModule {
     fun passStore(settingDao: SettingDao): PassStore = AndroidPassStore(settingDao)
 
     /**
-     * WebDAV 后端：服务器地址/账号/应用密码取自 settings（同步设置页 T10 写入）。
+     * 同步引擎（单例，**不绑定后端**）：WebDAV 后端由引擎的后端工厂在每次
+     * sync/testConnection 时按 settings **现场构造**（T8 审查 Important 2 修复——原先的
+     * `@Singleton` backend 在进程启动时冻结 settings 快照，设置页保存新配置后旧凭据
+     * 一直用到重启；工厂化让保存即时生效）。
      *
      * 未配置时三值为空串——构造不失败（无网络 I/O），首次 sync/testConnection 才报
-     * 不可达；UI 侧（T10）以配置完整性门禁入口。设置读取用 runBlocking 同步化
-     * （[DatabaseModule.deviceId] 同款先例，Provider 无挂起上下文）。
+     * 不可达；UI 侧（T10）以配置完整性门禁入口。
      */
-    @Provides
-    @Singleton
-    fun syncBackend(settingDao: SettingDao): SyncBackend = runBlocking {
-        WebDavBackend(
-            baseUrl = settingDao.get(KEY_SYNC_URL).orEmpty(),
-            user = settingDao.get(KEY_SYNC_USER).orEmpty(),
-            pass = settingDao.get(KEY_SYNC_DAV_PASS).orEmpty(),
-        )
-    }
-
     @Provides
     @Singleton
     fun syncEngine(
         db: WumiDatabase,
-        backend: SyncBackend,
         passStore: PassStore,
         @DeviceId deviceId: String,
-    ): SyncEngine = SyncEngine(db, backend, passStore, deviceId)
+        settingDao: SettingDao,
+    ): SyncEngine = SyncEngine(
+        db,
+        backendFactory = {
+            WebDavBackend(
+                baseUrl = settingDao.get(KEY_SYNC_URL).orEmpty(),
+                user = settingDao.get(KEY_SYNC_USER).orEmpty(),
+                pass = settingDao.get(KEY_SYNC_DAV_PASS).orEmpty(),
+            )
+        },
+        passStore = passStore,
+        deviceId = deviceId,
+    )
 }

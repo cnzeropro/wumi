@@ -72,7 +72,7 @@ class SyncEngineTest {
             .build()
 
     private fun engine(database: WumiDatabase = db, dev: String = "dev-a", clock: () -> Long = { 1_000L }) =
-        SyncEngine(database, backend, passStore, dev, clock)
+        SyncEngine(database, { backend }, passStore, dev, clock)
 
     private fun account(dev: String = "dev-a", now: Long = 1L) = AccountEntity(
         uuid7(now), "现金", "💵", "CNY", 0, AccountType.CASH,
@@ -176,7 +176,7 @@ class SyncEngineTest {
         try {
             val accB = account("dev-b", 2L).also { dbB.accountDao().upsert(it) }
             dbB.outboxDao().enqueue(OutboxEntity(entityType = "account", recordId = accB.id, queuedAt = 2))
-            val engineB = SyncEngine(dbB, racing, passStore, "dev-b")
+            val engineB = SyncEngine(dbB, { racing }, passStore, "dev-b")
             assertEquals(SyncEngine.SyncResult.Success, engineB.sync())
 
             val manifest = decodeManifest()

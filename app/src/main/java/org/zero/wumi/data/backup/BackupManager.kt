@@ -2,7 +2,7 @@ package org.zero.wumi.data.backup
 
 import androidx.room.withTransaction
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
@@ -93,22 +93,28 @@ class BackupManager(
      *
      * 注意 `clearAllTables()` 禁止在事务内调用（Room 限制），故先清库，
      * 再单独事务批量 upsert 以提高写入效率。
+     * **清库→回填→兜底种子整段不可取消**（T1 审查遗留 2a）：协程中断若落在清库与回填之间
+     * 会留下空库；`NonCancellable` 保证恢复原子完成，取消在完成后才抛回调用方。
      * 兜底：v1 旧文件无币种数据（v2 文件币种也可能为空），clearAllTables 后汇率表
-     * 可能被清空——最后按 [DefaultFx] 缺省种子补齐，保证恢复后仍可记外币账。
+     * 可能被清空——最后按 [DefaultFx] 缺省种子补齐，保证恢复后仍可记外币账；
+     * 判空口径为含墓碑的全表 COUNT（T1 审查遗留 2b，与 WumiDbCallback 一致）——
+     * 用户删光币种（留墓碑）后恢复不会被重新种回。
      */
-    suspend fun restoreFrom(file: File) = withContext(Dispatchers.IO) {
-        val data = json.decodeFromString<BackupFile>(file.readText())
+    suspend fun restoreFrom(file: File) {
+        val data = withContext(Dispatchers.IO) { json.decodeFromString<BackupFile>(file.readText()) }
         require(data.formatVersion <= 2) { "unsupported backup formatVersion: ${data.formatVersion}" }
-        db.clearAllTables()
-        db.withTransaction {
-            data.accounts.forEach { db.accountDao().upsert(it) }
-            data.categories.forEach { db.categoryDao().upsert(it) }
-            data.transactions.forEach { db.transactionDao().insert(it) }
-            data.settings.forEach { db.settingDao().put(it) }
-            db.currencyDao().upsertAll(data.currencies)
-        }
-        if (db.currencyDao().observeAll().first().isEmpty()) {
-            db.currencyDao().upsertAll(DefaultFx.defs(System.currentTimeMillis(), deviceId))
+        withContext(Dispatchers.IO + NonCancellable) {
+            db.clearAllTables()
+            db.withTransaction {
+                data.accounts.forEach { db.accountDao().upsert(it) }
+                data.categories.forEach { db.categoryDao().upsert(it) }
+                data.transactions.forEach { db.transactionDao().insert(it) }
+                data.settings.forEach { db.settingDao().put(it) }
+                db.currencyDao().upsertAll(data.currencies)
+            }
+            if (db.currencyDao().countAll() == 0L) {
+                db.currencyDao().upsertAll(DefaultFx.defs(System.currentTimeMillis(), deviceId))
+            }
         }
     }
 }

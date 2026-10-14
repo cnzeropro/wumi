@@ -1,0 +1,159 @@
+package org.zero.wumi.ui.sync
+
+import android.app.Application
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import org.zero.wumi.data.local.WumiDatabase
+import org.zero.wumi.data.local.entity.SettingEntity
+import org.zero.wumi.di.KEY_LAST_SYNC_AT
+import org.zero.wumi.di.KEY_SYNC_DAV_PASS
+import org.zero.wumi.di.KEY_SYNC_URL
+import org.zero.wumi.di.KEY_SYNC_USER
+import org.zero.wumi.sync.backend.Fault
+import org.zero.wumi.sync.backend.InMemoryWebDav
+import org.zero.wumi.sync.crypto.PassStore
+import org.zero.wumi.sync.engine.SyncEngine
+
+/**
+ * 同步设置页 ViewModel 测试（v0.3 Task 10）：保存并测试连接 / 配置持久化回读 / 断开清除。
+ *
+ * in-memory db + 假 PassStore（绕开 Keystore）+ 假后端（InMemoryWebDav，故障注入连接失败）；
+ * SyncEngine 的后端工厂在测试里直接给内存实现——「按 settings 现场构造」的生产装配在
+ * SyncModule（工厂读库时机即修复点，Hilt 装配不属单测范围）。
+ */
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+class SyncViewModelTest {
+    private val dispatcher = StandardTestDispatcher()
+    private lateinit var db: WumiDatabase
+    private lateinit var passStore: FakePassStore
+    private lateinit var backend: InMemoryWebDav
+    private lateinit var vm: SyncViewModel
+
+    /** 口令假存储：绕开 Keystore 设备 API，记录 save/clear 结果供断言。 */
+    private class FakePassStore(var pass: CharArray?) : PassStore {
+        override suspend fun save(password: CharArray) {
+            pass = password
+        }
+
+        override suspend fun load(): CharArray? = pass
+
+        override suspend fun clear() {
+            pass = null
+        }
+    }
+
+    @Before
+    fun setup() {
+        Dispatchers.setMain(dispatcher)
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        db = Room.inMemoryDatabaseBuilder(context, WumiDatabase::class.java).allowMainThreadQueries().build()
+        passStore = FakePassStore(null)
+        backend = InMemoryWebDav()
+        vm = newVm()
+    }
+
+    @After
+    fun teardown() {
+        Dispatchers.resetMain()
+        db.close()
+    }
+
+    private fun newVm(): SyncViewModel = SyncViewModel(
+        settingDao = db.settingDao(),
+        passStore = passStore,
+        engine = SyncEngine(db, { backend }, passStore, "dev-test"),
+    )
+
+    /** 表单已填的完整配置（含加密口令）。 */
+    private fun SyncViewModel.fillForm() = update {
+        it.copy(url = "https://dav.jianguoyun.com/dav/", user = "a@b.com", appPass = "app-pass", pass = "secret-口令")
+    }
+
+    private suspend fun nextMessage(): String = vm.message.first()
+
+    @Test
+    fun saveAndTest_persists_and_reports_connection_result() = runTest(dispatcher) {
+        advanceUntilIdle() // 等 init 读回 settings
+        vm.fillForm()
+        vm.saveAndTest().join()
+
+        // 三键落库 + 口令记忆 + 表单口令清空并标记已存
+        assertEquals("https://dav.jianguoyun.com/dav/", db.settingDao().get(KEY_SYNC_URL))
+        assertEquals("a@b.com", db.settingDao().get(KEY_SYNC_USER))
+        assertEquals("app-pass", db.settingDao().get(KEY_SYNC_DAV_PASS))
+        assertEquals("secret-口令", String(passStore.pass!!))
+        assertTrue(vm.syncConfig.value.passStored)
+        assertEquals("", vm.syncConfig.value.pass)
+        assertTrue(vm.status.value.configured)
+        assertEquals("连接成功", nextMessage())
+    }
+
+    @Test
+    fun saveAndTest_reports_failure_when_backend_offline() = runTest(dispatcher) {
+        advanceUntilIdle()
+        backend.fault = Fault.Offline
+        vm.fillForm()
+        vm.saveAndTest().join()
+        // 配置仍已保存（先存后测），但连接结果如实报告失败
+        assertEquals("app-pass", db.settingDao().get(KEY_SYNC_DAV_PASS))
+        assertEquals("连接失败，请检查地址、账号与应用密码", nextMessage())
+    }
+
+    @Test
+    fun form_initializes_from_persisted_settings() = runTest(dispatcher) {
+        advanceUntilIdle()
+        vm.fillForm()
+        vm.saveAndTest().join()
+
+        // 重建 VM（模拟重进设置页）：明文配置回显；加密口令不回显，仅标记已存储。
+        // advanceUntilIdle 推不动 Room 真实线程池（FxViewModelTest 同款竞速），挂起等 init 读回配置
+        val reloaded = newVm()
+        reloaded.status.first { it.configured }
+        assertEquals("https://dav.jianguoyun.com/dav/", reloaded.syncConfig.value.url)
+        assertEquals("a@b.com", reloaded.syncConfig.value.user)
+        assertEquals("app-pass", reloaded.syncConfig.value.appPass)
+        assertEquals("", reloaded.syncConfig.value.pass)
+        assertTrue(reloaded.syncConfig.value.passStored)
+        assertTrue(reloaded.status.value.configured)
+    }
+
+    @Test
+    fun disconnect_clears_local_config_and_pass() = runTest(dispatcher) {
+        advanceUntilIdle()
+        vm.fillForm()
+        vm.saveAndTest().join()
+        assertEquals("连接成功", nextMessage()) // 先消费保存时的提示，避免断言吃到旧消息
+        db.settingDao().put(SettingEntity(KEY_LAST_SYNC_AT, "123"))
+
+        vm.disconnect().join()
+        assertNull(db.settingDao().get(KEY_SYNC_URL))
+        assertNull(db.settingDao().get(KEY_SYNC_USER))
+        assertNull(db.settingDao().get(KEY_SYNC_DAV_PASS))
+        assertNull(db.settingDao().get(KEY_LAST_SYNC_AT))
+        assertNull(passStore.pass)
+        assertFalse(vm.syncConfig.value.passStored)
+        assertFalse(vm.status.value.configured)
+        assertEquals("已断开同步，云端数据不受影响", nextMessage())
+    }
+}

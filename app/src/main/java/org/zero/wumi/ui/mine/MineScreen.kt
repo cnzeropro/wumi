@@ -16,12 +16,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 
-/** 我的页：账户管理/分类管理/汇率管理/数据导出入口 + 关于区（应用名、版本、slogan）。 */
+/** 我的页：账户管理/分类管理/汇率管理/同步/数据导出入口 + 关于区（应用名、版本、slogan）。 */
 @Composable
 fun MineScreen(
     onOpenAccounts: () -> Unit = {},
     onOpenCategories: () -> Unit = {},
     onOpenFx: () -> Unit = {},
+    onOpenSync: () -> Unit = {},
     onOpenExport: () -> Unit = {},
 ) {
     Column(Modifier.fillMaxSize()) {
@@ -41,6 +42,13 @@ fun MineScreen(
             headlineContent = { Text("汇率管理") },
             leadingContent = { Text("💱", style = MaterialTheme.typography.headlineSmall) },
             modifier = Modifier.clickable { onOpenFx() },
+        )
+        HorizontalDivider()
+        ListItem(
+            headlineContent = { Text("同步") },
+            supportingContent = { Text("多设备互记 · 端到端加密") },
+            leadingContent = { Text("💫", style = MaterialTheme.typography.headlineSmall) },
+            modifier = Modifier.clickable { onOpenSync() },
         )
         HorizontalDivider()
         ListItem(

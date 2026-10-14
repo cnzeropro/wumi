@@ -80,7 +80,7 @@ class SyncScenariosTest {
             .build()
 
     private fun engine(database: WumiDatabase = db, dev: String = "dev-a", clock: () -> Long = { 1_000L }) =
-        SyncEngine(database, backend, passStore, dev, clock)
+        SyncEngine(database, { backend }, passStore, dev, clock)
 
     private fun account(dev: String = "dev-a", now: Long = 1L) = AccountEntity(
         uuid7(now), "现金", "💵", "CNY", 0, AccountType.CASH,
@@ -216,7 +216,7 @@ class SyncScenariosTest {
                     return backend.put(path, bytes, ifMatch)
                 }
             }
-            assertEquals(SyncEngine.SyncResult.Success, SyncEngine(dbB, racing, passStore, "dev-b").sync())
+            assertEquals(SyncEngine.SyncResult.Success, SyncEngine(dbB, { racing }, passStore, "dev-b").sync())
             assertEquals("412 一次重放后成功", 2, manifestPuts)
 
             // 终态 = A 版（LWW），两台一致
@@ -246,7 +246,7 @@ class SyncScenariosTest {
                 return backend.put(path, bytes, ifMatch)
             }
         }
-        assertEquals(SyncEngine.SyncResult.Success, SyncEngine(db, corrupting, passStore, "dev-a").sync())
+        assertEquals(SyncEngine.SyncResult.Success, SyncEngine(db, { corrupting }, passStore, "dev-a").sync())
 
         // 前置证明：云端 shard2 确已不可解密（GCM 校验失败统一抛 WrongPassException）
         assertTrue(

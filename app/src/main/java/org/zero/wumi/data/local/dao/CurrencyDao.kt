@@ -25,6 +25,10 @@ interface CurrencyDao {
     @Query("SELECT * FROM currencies")
     suspend fun allForBackup(): List<CurrencyEntity>
 
+    /** 全表行数（含软删墓碑）：恢复兜底种子判断与 WumiDbCallback 的 COUNT 口径一致。 */
+    @Query("SELECT COUNT(*) FROM currencies")
+    suspend fun countAll(): Long
+
     /** 手改/拉取汇率；返回命中行数（0 = 币种不存在，调用方据此跳过 outbox 入队）。 */
     @Query("UPDATE currencies SET rateToBase = :rate, rateUpdatedAt = :at, updatedAt = :at WHERE code = :code")
     suspend fun updateRate(code: String, rate: String, at: Long): Int

@@ -58,14 +58,16 @@ private data class Snapshot(val entities: List<OpEntity>)
  * 新设备不在注册表 → 先应用 latestSnapshot 再从头消费全部分片。
  *
  * @param db 本地库（五 DAO + outbox；合并与 outbox 删除均走库事务）
- * @param backend 存储后端（真实 WebDAV / 内存模拟）
+ * @param backendFactory 后端工厂：每次 sync/testConnection 现场构造 [SyncBackend]
+ *   （T8 审查 Important 2 修复——注入构造好的单例会在进程启动时冻结 settings 快照，
+ *   设置页保存新配置后旧凭据一直用到重启；工厂化让保存即时生效）
  * @param passStore 口令存取（Keystore 加密，见 [PassStore]）
  * @param deviceId 本机设备标识（LWW 决胜与水位注册键）
  * @param clock 时钟注入（快照命名；测试可控）
  */
 class SyncEngine(
     private val db: WumiDatabase,
-    private val backend: SyncBackend,
+    private val backendFactory: suspend () -> SyncBackend,
     private val passStore: PassStore,
     @DeviceId private val deviceId: String,
     private val clock: () -> Long = System::currentTimeMillis,
@@ -89,7 +91,7 @@ class SyncEngine(
     suspend fun sync(): SyncResult {
         val pass = passStore.load() ?: return SyncResult.Failed("未配置加密口令")
         return try {
-            runSession(pass)
+            runSession(backendFactory(), pass)
         } catch (e: CancellationException) {
             throw e
         } catch (e: IOException) {
@@ -103,7 +105,7 @@ class SyncEngine(
 
     /** 连接探测：列出远端根目录成功即认为可达（设置页「保存并测试连接」）。 */
     suspend fun testConnection(): Boolean = try {
-        backend.list(ROOT)
+        backendFactory().list(ROOT)
         true
     } catch (e: CancellationException) {
         throw e
@@ -113,7 +115,7 @@ class SyncEngine(
 
     // ---- 会话主体（≤3 轮 manifest 乐观锁重试） ----
 
-    private suspend fun runSession(pass: CharArray): SyncResult {
+    private suspend fun runSession(backend: SyncBackend, pass: CharArray): SyncResult {
         var maxPushedSeq = 0 // 本会话内已确认写上云端的最大片号（含冲突轮残留，防孤儿片丢失）
         for (round in 1..MAX_ROUNDS) {
             val file = backend.get(MANIFEST_PATH)
@@ -123,10 +125,10 @@ class SyncEngine(
                 backend.mkdir(ROOT)
                 backend.mkdir(OPS_DIR)
                 backend.mkdir(SNAPSHOTS_DIR)
-                val snapshotName = putSnapshot(pass, collectSnapshotEntities())
+                val snapshotName = putSnapshot(backend, pass, collectSnapshotEntities())
                 val pending = db.outboxDao().pending()
                 if (pending.isNotEmpty()) {
-                    maxPushedSeq = pushShards(pass, startSeq = 0, pending)
+                    maxPushedSeq = pushShards(backend, pass, startSeq = 0, pending)
                 }
                 val cursor = maxPushedSeq
                 val manifest = Manifest(
@@ -151,12 +153,12 @@ class SyncEngine(
             // ③ 拉取合并：水位之后的全部分片（含 list 发现的孤儿片）
             val existingSeqs = backend.list(OPS_DIR).mapNotNull(::shardSeqOf).sorted()
             val effectiveCursor = maxOf(manifest.opsCursor, existingSeqs.lastOrNull() ?: 0)
-            pullAndMerge(pass, manifest, effectiveCursor)
+            pullAndMerge(backend, pass, manifest, effectiveCursor)
 
             // ④ outbox 出队推送（无可推返回 null）
             val pending = db.outboxDao().pending()
             if (pending.isNotEmpty()) {
-                maxPushedSeq = maxOf(maxPushedSeq, pushShards(pass, effectiveCursor, pending))
+                maxPushedSeq = maxOf(maxPushedSeq, pushShards(backend, pass, effectiveCursor, pending))
             }
 
             // ⑤⑦ manifest 写回：opsCursor 覆盖已知最大片号，水位=本机已消费到的片号
@@ -169,7 +171,7 @@ class SyncEngine(
             when (val put = backend.put(MANIFEST_PATH, encrypt(pass, SyncJson.encodeToString(next)), file.etag)) {
                 is PutResult.Ok -> {
                     // ⑥ 压实：片数超限 → 快照 + 清全体已消费的旧片
-                    compactIfNeeded(pass, next, put.etag, existingSeqs)
+                    compactIfNeeded(backend, pass, next, put.etag, existingSeqs)
                     return SyncResult.Success
                 }
                 is PutResult.Conflict -> continue // 412 → 回①重拉重放
@@ -181,7 +183,7 @@ class SyncEngine(
     // ---- ③ 拉取与合并 ----
 
     /** 拉取水位之后的分片并 LWW 合并入库；新设备（未注册）先应用最新快照（快照+ops 混合回放）。 */
-    private suspend fun pullAndMerge(pass: CharArray, manifest: Manifest, effectiveCursor: Int) {
+    private suspend fun pullAndMerge(backend: SyncBackend, pass: CharArray, manifest: Manifest, effectiveCursor: Int) {
         val watermark = (manifest.devices[deviceId] ?: 0L).toInt()
         val collected = mutableListOf<OpEntity>()
 
@@ -263,7 +265,7 @@ class SyncEngine(
      *
      * @return 最后占用的片号；net 效果至少一次推送（PUT 成功而删行失败时下轮重推，LWW 幂等）
      */
-    private suspend fun pushShards(pass: CharArray, startSeq: Int, pending: List<OutboxEntity>): Int {
+    private suspend fun pushShards(backend: SyncBackend, pass: CharArray, startSeq: Int, pending: List<OutboxEntity>): Int {
         val ops = LinkedHashMap<String, OpEntity>()
         for (entry in pending.sortedBy { it.seq }) {
             currentOp(entry)?.let { ops["${entry.entityType}/${entry.recordId}"] = it }
@@ -271,7 +273,7 @@ class SyncEngine(
         var seq = startSeq
         if (ops.isNotEmpty()) {
             for (chunk in ops.values.chunked(SHARD_MAX_ENTITIES)) {
-                seq = putNextFreeShard(pass, seq, chunk)
+                seq = putNextFreeShard(backend, pass, seq, chunk)
             }
         }
         db.withTransaction { db.outboxDao().deleteBySeqs(pending.map { it.seq }) }
@@ -279,7 +281,7 @@ class SyncEngine(
     }
 
     /** 从 [fromSeq]+1 起寻找空闲片号写入（create-only；被占=并发或孤儿片，递增重试）。 */
-    private suspend fun putNextFreeShard(pass: CharArray, fromSeq: Int, entities: List<OpEntity>): Int {
+    private suspend fun putNextFreeShard(backend: SyncBackend, pass: CharArray, fromSeq: Int, entities: List<OpEntity>): Int {
         var seq = fromSeq
         repeat(SHARD_SLOT_RETRIES) {
             seq++
@@ -304,14 +306,14 @@ class SyncEngine(
      * 已知窄窗（记录在案）：新设备若恰在「读到旧 manifest」与「拉片」之间撞上首次压实清片，
      * 可能错过被清内容——需要新设备同步与首次压实严格并发才会发生，家庭共享上线前一并重审。
      */
-    private suspend fun compactIfNeeded(pass: CharArray, current: Manifest, etag: String, existingSeqs: List<Int>) {
+    private suspend fun compactIfNeeded(backend: SyncBackend, pass: CharArray, current: Manifest, etag: String, existingSeqs: List<Int>) {
         try {
             if (existingSeqs.size <= KEEP_SHARDS) return
             val minWatermark = current.devices.values.minOrNull() ?: return
             val clearable = existingSeqs.filter { it <= current.opsCursor - KEEP_SHARDS && it <= minWatermark }
             if (clearable.isEmpty()) return
 
-            val snapshotName = putSnapshot(pass, collectSnapshotEntities())
+            val snapshotName = putSnapshot(backend, pass, collectSnapshotEntities())
             val next = current.copy(latestSnapshot = snapshotName)
             when (backend.put(MANIFEST_PATH, encrypt(pass, SyncJson.encodeToString(next)), etag)) {
                 is PutResult.Ok -> clearable.forEach { seq ->
@@ -337,7 +339,7 @@ class SyncEngine(
             db.currencyDao().allForBackup().map { OpEntity(TABLE_CURRENCY, it.code, currencyToJson(it)) }
 
     /** 上传快照（create-only，文件名含时钟戳防覆盖）；返回仓内相对路径（manifest.latestSnapshot 值）。 */
-    private suspend fun putSnapshot(pass: CharArray, entities: List<OpEntity>): String {
+    private suspend fun putSnapshot(backend: SyncBackend, pass: CharArray, entities: List<OpEntity>): String {
         var attempt = 0
         while (true) {
             val stamp = if (attempt == 0) "${clock()}" else "${clock()}-$attempt"

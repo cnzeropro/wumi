@@ -14,6 +14,9 @@ object Routes {
     /** 二级路由：汇率管理（Task 8），从「我的」进入。 */
     const val FX = "fx"
 
+    /** 二级路由：同步设置（v0.3 Task 10），从「我的」进入。 */
+    const val SYNC = "sync"
+
     /** 二级路由：数据导出（Task 12），从「我的」进入。 */
     const val EXPORT = "export"
 

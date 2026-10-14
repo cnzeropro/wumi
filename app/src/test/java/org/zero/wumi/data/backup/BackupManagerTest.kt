@@ -118,6 +118,26 @@ class BackupManagerTest {
     }
 
     @Test
+    fun restore_all_tombstone_currencies_not_reseeded() = runTest {
+        // 唯一币种已软删（墓碑）的库 → 备份 v2 → restore：活行 0 但全表 COUNT > 0，
+        // 兜底种子不触发（与 WumiDbCallback 的含墓碑 COUNT 口径一致，T1 审查遗留 2b——
+        // 旧实现按 observeAll()（滤墓碑）判空，会把用户删光的币种种回 21 条）
+        val now = 1L
+        db.currencyDao().upsertAll(
+            listOf(
+                CurrencyEntity("USD", "美元", "$", 2, "7.12", now, uuid7(now), now, now, deletedAt = now, deviceId = dev),
+            ),
+        )
+        val f = mgr.backupNow()
+        db.clearAllTables()
+        assertTrue(db.currencyDao().allForBackup().isEmpty())
+        mgr.restoreFrom(f)
+        // 墓碑随备份恢复（全表 1 行），且不再种回默认币种：活行仍为 0
+        assertEquals(1, db.currencyDao().allForBackup().size)
+        assertTrue(db.currencyDao().observeAll().first().isEmpty())
+    }
+
+    @Test
     fun restore_v1_legacy_file_still_works() = runTest {
         // 手工构造无 currencies 字段的 JSON（formatVersion=1 形态）→ restoreFrom 不抛，
         // 且清库后汇率表由 DefaultFx 缺省种子兜底为非空（v1 文件无币种数据）
