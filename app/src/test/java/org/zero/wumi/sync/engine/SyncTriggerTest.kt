@@ -3,6 +3,7 @@ package org.zero.wumi.sync.engine
 import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -26,14 +27,18 @@ import org.zero.wumi.data.local.entity.OutboxEntity
 import org.zero.wumi.data.local.entity.SettingEntity
 import org.zero.wumi.data.local.entity.TransactionEntity
 import org.zero.wumi.data.local.entity.TxType
+import org.zero.wumi.data.repo.TransactionRepository
 import org.zero.wumi.di.KEY_LAST_SYNC_AT
 import org.zero.wumi.di.KEY_SYNC_URL
+import org.zero.wumi.sync.backend.FileWithEtag
 import org.zero.wumi.sync.backend.InMemoryWebDav
+import org.zero.wumi.sync.backend.SyncBackend
 import org.zero.wumi.sync.crypto.PassStore
 import org.zero.wumi.util.uuid7
 
 /**
- * 触发接线单测（v0.3 Task 11）：SyncUiState 状态流转 + scheduleSyncIfDirty 门禁。
+ * 触发接线单测（v0.3 Task 11）：SyncUiState 状态流转 + scheduleSyncIfDirty 门禁
+ * + 会话全路径互斥（审查 Important）+ repo 写入触发链回归。
  *
  * 引擎挂 TestScope——防抖窗口走虚拟时钟（advanceUntilIdle 推进）；Room 挂起调用走真实
  * 线程池，join 等排期任务真正收尾后再断言（FxViewModelTest 同款竞速规避）。
@@ -57,6 +62,14 @@ class SyncTriggerTest {
 
         override suspend fun clear() {
             pass = null
+        }
+    }
+
+    /** 首个 GET 挂在 gate 上的慢后端：制造确定性的「会话在途」窗口供并发断言（其余原语直通内存后端）。 */
+    private class GatedBackend(private val inner: SyncBackend, private val gate: CompletableDeferred<Unit>) : SyncBackend by inner {
+        override suspend fun get(path: String): FileWithEtag? {
+            gate.await()
+            return inner.get(path)
         }
     }
 
@@ -137,5 +150,45 @@ class SyncTriggerTest {
         assertEquals(1_234L, engine.syncState.value.lastOkAt)
         assertTrue(db.outboxDao().pending().isEmpty())
         assertNotNull(backend.get(SyncEngine.MANIFEST_PATH))
+    }
+
+    // ---- ③ 触发链回归（T11 审查盲区）：repo 写入 → 尾部调度 → 防抖到点自动会话 ----
+
+    @Test
+    fun repo_write_triggers_sync_scheduling() = runTest {
+        val engine = configuredEngine(this)
+        val repo = TransactionRepository(db, db.transactionDao(), db.outboxDao(), "dev-a", engine)
+        val a = AccountEntity(uuid7(1L), "现金", "💵", "CNY", 0, AccountType.CASH, createdAt = 1, updatedAt = 1, deviceId = "dev-a")
+        db.accountDao().upsert(a)
+
+        // 经 repo 记一笔支出（同事务入队 outbox + 尾部 30s 防抖调度）；advanceUntilIdle 推过防抖窗口
+        repo.addExpense(2_500, "CNY", a.id, null, date = 1, note = "午饭")
+        advanceUntilIdle()
+
+        // 触发链通：自动会话确实发起到收尾（终态 OK 且 outbox 清空；链路若断则此处挂起至 runTest 超时失败）
+        engine.syncState.first { it.phase == SyncEngine.Phase.OK }
+        assertTrue(db.outboxDao().pending().isEmpty())
+    }
+
+    // ---- ④ 会话全路径互斥（T11 审查 Important）：已有会话在途 → 第二会话被拒且不污染状态流 ----
+
+    @Test
+    fun sync_rejects_concurrent_session_and_keeps_state_clean() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        db.settingDao().put(SettingEntity(KEY_SYNC_URL, "https://dav.example.com/dav/"))
+        val engine = SyncEngine(db, { GatedBackend(backend, gate) }, passStore, "dev-a", clock = { 1_234L }, scope = this, settings = db.settingDao())
+        seedPendingTx()
+
+        val first = launch { engine.sync() }
+        engine.syncState.first { it.phase == SyncEngine.Phase.SYNCING } // 首会话已入途（卡在受闸 GET）
+
+        // 第二会话（模拟手动 syncNow 撞自动会话）：入口 CAS 拒绝、状态流仍归属首会话（不落 FAILED 误导）
+        assertEquals(SyncEngine.SyncResult.Failed("已有同步在进行"), engine.sync())
+        assertEquals(SyncEngine.Phase.SYNCING, engine.syncState.value.phase)
+
+        gate.complete(Unit) // 放行首会话收尾
+        first.join()
+        assertEquals(SyncEngine.Phase.OK, engine.syncState.value.phase)
+        assertTrue(db.outboxDao().pending().isEmpty())
     }
 }

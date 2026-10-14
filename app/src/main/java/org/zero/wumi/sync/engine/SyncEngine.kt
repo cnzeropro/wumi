@@ -125,7 +125,7 @@ class SyncEngine(
     /** 防抖排期在途标志：true = 已有窗口未到点（新请求合并，不另起排期）。 */
     private val scheduled = AtomicBoolean(false)
 
-    /** 自动触发的会话在途标志：防止防抖会话与另一会话并发撞 manifest 乐观锁。 */
+    /** 会话在途标志（手动/Worker/防抖自动全路径共用）：同一时刻只允许一个会话，防撞 manifest 乐观锁。 */
     private val syncing = AtomicBoolean(false)
 
     init {
@@ -147,31 +147,42 @@ class SyncEngine(
      *
      * 状态流（Task 11）：进入即置 SYNCING；终态落 OK（同时把最近同步时间写回 settings，
      * 自动触发场景的唯一定期落点，设置页/角标共享）/ OFFLINE / FAILED+reason；取消则回 IDLE。
+     *
+     * 互斥（T11 审查 Important 修复）：入口 CAS 与防抖路径共用 [syncing]，手动 syncNow、
+     * 下拉刷新、6h Worker、防抖到点全路径同一时刻只放行一个会话。已有会话在途时立即返回
+     * [SyncResult.Failed]（reason「已有同步在进行」）且**不触碰状态流**——角标仍归属在途
+     * 会话，不落 FAILED 误导；手动入口该文案经 Snackbar 显示属可接受打扰。
      */
     suspend fun sync(): SyncResult {
-        _syncState.value = _syncState.value.copy(phase = Phase.SYNCING, reason = null)
-        val result = try {
-            doSync()
-        } catch (e: CancellationException) {
-            _syncState.value = _syncState.value.copy(phase = Phase.IDLE)
-            throw e
-        }
-        when (result) {
-            is SyncResult.Success -> {
-                val now = clock()
-                settings?.put(SettingEntity(KEY_LAST_SYNC_AT, now.toString()))
-                _syncState.value = SyncUiState(Phase.OK, lastOkAt = now, reason = null)
+        if (!syncing.compareAndSet(false, true)) return SyncResult.Failed("已有同步在进行")
+        try {
+            _syncState.value = _syncState.value.copy(phase = Phase.SYNCING, reason = null)
+            val result = try {
+                doSync()
+            } catch (e: CancellationException) {
+                _syncState.value = _syncState.value.copy(phase = Phase.IDLE)
+                throw e
             }
-            SyncResult.Offline -> _syncState.value = _syncState.value.copy(phase = Phase.OFFLINE)
-            is SyncResult.Failed -> _syncState.value = _syncState.value.copy(phase = Phase.FAILED, reason = result.reason)
+            when (result) {
+                is SyncResult.Success -> {
+                    val now = clock()
+                    settings?.put(SettingEntity(KEY_LAST_SYNC_AT, now.toString()))
+                    _syncState.value = SyncUiState(Phase.OK, lastOkAt = now, reason = null)
+                }
+                SyncResult.Offline -> _syncState.value = _syncState.value.copy(phase = Phase.OFFLINE)
+                is SyncResult.Failed -> _syncState.value = _syncState.value.copy(phase = Phase.FAILED, reason = result.reason)
+            }
+            return result
+        } finally {
+            syncing.set(false)
         }
-        return result
     }
 
     /**
      * 脏触发防抖调度（业务写入 30s / 回前台 5s 共用入口）：防抖窗口内的新请求合并为一次
-     * （同一时刻只有一个排期任务）；到点后过三道门禁——已有会话在途不并发（outbox 残留由
-     * 下个触发点补推）、outbox 为空不触发、未配置不触发——通过才真正 [sync]。
+     * （同一时刻只有一个排期任务）；到点后过两道门禁——outbox 为空不触发、未配置不触发——
+     * 通过才调 [sync]。「已有会话在途」门禁内移至 [sync] 入口 CAS：撞锁返回的 Failed 不写
+     * 状态流，此处直接忽略结果即可（角标语义不受污染，outbox 残留由下个触发点补推）。
      *
      * @param debounceMs 防抖窗口：业务写入用默认 [WRITE_DEBOUNCE_MS]，回前台用 [FOREGROUND_DEBOUNCE_MS]
      * @return 排期任务；合并进既有窗口或未装配 scope 时为 null
@@ -185,12 +196,7 @@ class SyncEngine(
             } finally {
                 scheduled.set(false)
             }
-            if (!syncing.compareAndSet(false, true)) return@launch
-            try {
-                if (db.outboxDao().pending().isNotEmpty() && isConfigured()) sync()
-            } finally {
-                syncing.set(false)
-            }
+            if (db.outboxDao().pending().isNotEmpty() && isConfigured()) sync()
         }
     }
 
