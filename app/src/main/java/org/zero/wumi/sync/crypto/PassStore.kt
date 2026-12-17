@@ -20,7 +20,7 @@ import org.zero.wumi.data.local.entity.SettingEntity
  * 设备克隆导致 Keystore 密钥不可用时静默降级为「未记住」。
  */
 interface PassStore {
-    /** 记住口令：密文落 settings，并轮换生成校验盐 + 口令校验值（供 manifest 比对，见 [AndroidPassStore]）。 */
+    /** 记住口令：密文落 settings，并轮换生成校验盐 + 口令校验值（本机自洽三元组，当前无跨端消费者，见 [AndroidPassStore]）。 */
     suspend fun save(password: CharArray)
 
     /** 取回记住的口令；未存或解密失败（Keystore 密钥失效等）返回 null，上层据此要求重输。 */
@@ -46,8 +46,8 @@ interface KeystoreCipher {
  * [AndroidKeystoreCipher] 薄壳内，三段逻辑可在 JVM 用假加密器全测。
  *
  * **盐隔离（T2 审查硬项）**：save 时轮换生成自有校验盐 [KEY_PASS_SALT]（settings 通道），
- * 配套落库口令校验值 [KEY_PASS_CHECK] = `CryptoEngine.passCheckValue(口令, 盐)`（成对写入，
- * manifest 上传/比对直接取用，spec §3.2②）。该盐与 KEK 派生盐在结构上完全分离：
+ * 配套落库口令校验值 [KEY_PASS_CHECK] = `CryptoEngine.passCheckValue(口令, 盐)`（成对写入；
+ * 当前无消费者——manifest 校验值由 SyncEngine 以常量盐自行派生，不经此键）。该盐与 KEK 派生盐在结构上完全分离：
  *
  * - 生成点不同：本盐由 [AndroidPassStore] 的 SecureRandom 生成；KEK 盐只在
  *   `CryptoEngine.encrypt` 内部生成，不经任何参数出入该函数；
@@ -103,7 +103,12 @@ class AndroidPassStore(
         /** settings 键：口令校验盐（Base64，PassStore 自有通道，与 KEK 文件头盐无关）。 */
         const val KEY_PASS_SALT = "passStoreSalt"
 
-        /** settings 键：口令校验值（Base64 32B = passCheckValue(口令, passStoreSalt)）。 */
+        /**
+         * settings 键：口令校验值（Base64 32B = passCheckValue(口令, passStoreSalt)）。
+         *
+         * 当前无消费者：SyncEngine 的 manifest 校验值用常量盐自行派生（passCheckOf），不经此键。
+         * 不可直接拿它做跨设备比对——盐每次 save 随机轮换，两设备即使口令相同校验值也永不相等。
+         */
         const val KEY_PASS_CHECK = "passCheck"
 
         private const val SALT_LEN = 16

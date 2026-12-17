@@ -15,14 +15,37 @@ import org.zero.wumi.data.local.entity.CategoryEntity
 import org.zero.wumi.data.local.entity.CurrencyEntity
 import org.zero.wumi.data.local.entity.SettingEntity
 import org.zero.wumi.data.local.entity.TransactionEntity
+import org.zero.wumi.di.KEY_SYNC_DAV_PASS
+import org.zero.wumi.sync.crypto.AndroidPassStore
 import java.io.File
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+
+/** settings 键：设备身份（与 `DatabaseModule.DEVICE_ID_KEY` 同源；后者 private 不可见，故以字面量定义）。 */
+private const val DEVICE_ID_SETTING_KEY = "deviceId"
+
+/**
+ * 本机态 settings 键：不入备份/导出，恢复时保留本机现值（v0.3 终审必修 F-1）。
+ *
+ * - `deviceId`：设备身份，同步基因的「最后修改者」；随备份走会让换机后的两台设备共用同一身份；
+ * - 同步凭据与口令校验材料（WebDAV 应用密码明文、Keystore 口令密文、PassStore 校验盐与
+ *   校验值）：设备私有秘密，随 JSON 导出/滚动备份离开设备即扩大泄露面
+ *   （passCheck/passStoreSalt 是加密口令的离线验证材料）。
+ */
+private val DEVICE_LOCAL_SETTINGS_KEYS = setOf(
+    DEVICE_ID_SETTING_KEY,
+    AndroidPassStore.KEY_SYNC_PASS_ENC,
+    AndroidPassStore.KEY_PASS_SALT,
+    AndroidPassStore.KEY_PASS_CHECK,
+    KEY_SYNC_DAV_PASS,
+)
 
 /**
  * 备份文件顶层结构；formatVersion 用于未来格式演进（spec §9.2）。
  *
  * v2 起含币种表；v1 旧文件缺 `currencies` 字段，decode 时按缺省空列表补齐（向后兼容）。
+ * `settings` 不含本机态键（[DEVICE_LOCAL_SETTINGS_KEYS]）：设备身份与同步凭据/口令校验
+ * 材料属设备私有，不入备份与导出；[BackupManager.restoreFrom] 恢复时保留本机现值。
  */
 @Serializable
 data class BackupFile(
@@ -61,7 +84,8 @@ class BackupManager(
             accounts = db.accountDao().allForBackup(),
             categories = db.categoryDao().allForBackup(),
             transactions = db.transactionDao().allForBackup(),
-            settings = db.settingDao().allForBackup(),
+            // 本机态键（设备身份/同步凭据/口令校验材料）不入备份；导出页走同一出口同享口径
+            settings = db.settingDao().allForBackup().filter { it.key !in DEVICE_LOCAL_SETTINGS_KEYS },
             currencies = db.currencyDao().allForBackup(),
         )
     }
@@ -99,18 +123,38 @@ class BackupManager(
      * 可能被清空——最后按 [DefaultFx] 缺省种子补齐，保证恢复后仍可记外币账；
      * 判空口径为含墓碑的全表 COUNT（T1 审查遗留 2b，与 WumiDbCallback 一致）——
      * 用户删光币种（留墓碑）后恢复不会被重新种回。
+     *
+     * 本机态键（[DEVICE_LOCAL_SETTINGS_KEYS]）不随备份走，但 clearAllTables 会连带清掉——
+     * 清库前先读出本机现值，回填后原样写回：同机恢复设备身份与同步配置不变；异机恢复保留
+     * 本机值、备份来源设备的值不覆盖进来（旧版本备份文件里残留的本机态键同样滤除）；
+     * `deviceId` 读出为 null 时以构造注入的 deviceId 兜底，保证恢复后设备身份必在。
      */
     suspend fun restoreFrom(file: File) {
         val data = withContext(Dispatchers.IO) { json.decodeFromString<BackupFile>(file.readText()) }
         require(data.formatVersion <= 2) { "unsupported backup formatVersion: ${data.formatVersion}" }
         withContext(Dispatchers.IO + NonCancellable) {
+            // 本机态键不随备份走（见上）：clearAllTables 前先抢救本机现值
+            val localValues = db.withTransaction {
+                DEVICE_LOCAL_SETTINGS_KEYS.associateWith { db.settingDao().get(it) }
+            }
             db.clearAllTables()
             db.withTransaction {
                 data.accounts.forEach { db.accountDao().upsert(it) }
                 data.categories.forEach { db.categoryDao().upsert(it) }
                 data.transactions.forEach { db.transactionDao().insert(it) }
-                data.settings.forEach { db.settingDao().put(it) }
+                // 回填同样滤本机态键：旧版本 App 产出的备份可能仍带这些键（全表入备份），
+                // 恢复时不得让他机身份/凭据覆盖本机
+                data.settings.filter { it.key !in DEVICE_LOCAL_SETTINGS_KEYS }
+                    .forEach { db.settingDao().put(it) }
                 db.currencyDao().upsertAll(data.currencies)
+                // 本机态键原样写回：原先非 null 的恢复原值，原先为 null 的保持缺失
+                DEVICE_LOCAL_SETTINGS_KEYS.forEach { key ->
+                    localValues[key]?.let { db.settingDao().put(SettingEntity(key, it)) }
+                }
+                // deviceId 兜底：本机原无（理论不可达，首启即生成）时以注入的 deviceId 补上
+                if (localValues[DEVICE_ID_SETTING_KEY] == null) {
+                    db.settingDao().put(SettingEntity(DEVICE_ID_SETTING_KEY, deviceId))
+                }
             }
             if (db.currencyDao().countAll() == 0L) {
                 db.currencyDao().upsertAll(DefaultFx.defs(System.currentTimeMillis(), deviceId))

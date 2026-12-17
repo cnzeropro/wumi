@@ -18,6 +18,10 @@ import org.zero.wumi.data.local.WumiDatabase
 import org.zero.wumi.data.local.entity.AccountEntity
 import org.zero.wumi.data.local.entity.AccountType
 import org.zero.wumi.data.local.entity.CurrencyEntity
+import org.zero.wumi.data.local.entity.SettingEntity
+import org.zero.wumi.di.KEY_LAST_SYNC_AT
+import org.zero.wumi.di.KEY_SYNC_DAV_PASS
+import org.zero.wumi.sync.crypto.AndroidPassStore
 import org.zero.wumi.util.uuid7
 import java.io.File
 
@@ -154,5 +158,101 @@ class BackupManagerTest {
         val f = File(dir, "wumi-backup-legacy-v1.json").apply { writeText(legacy) }
         mgr.restoreFrom(f)
         assertEquals(21, db.currencyDao().observeAll().first().size)   // DefaultFx 全量种子
+    }
+
+    @Test
+    fun backup_excludes_device_local_settings() = runTest {
+        // F-1：本机态键（设备身份 + 同步凭据/口令校验材料）不入备份/导出，业务键不受过滤影响
+        db.settingDao().put(SettingEntity("deviceId", "dev-local-id"))
+        db.settingDao().put(SettingEntity(KEY_SYNC_DAV_PASS, "dav-app-pass"))
+        db.settingDao().put(SettingEntity(AndroidPassStore.KEY_SYNC_PASS_ENC, "enc-blob"))
+        db.settingDao().put(SettingEntity(AndroidPassStore.KEY_PASS_SALT, "salt-b64"))
+        db.settingDao().put(SettingEntity(AndroidPassStore.KEY_PASS_CHECK, "check-b64"))
+        db.settingDao().put(SettingEntity(KEY_LAST_SYNC_AT, "1700000000000"))   // 业务键（对照组）
+
+        val text = mgr.backupNow().readText()
+        // 库中无业务行，这些键名/值不应出现在备份 JSON 任何角落
+        assertFalse(text.contains("\"deviceId\""))
+        assertFalse(text.contains("\"syncDavPass\""))
+        assertFalse(text.contains("\"syncPassEnc\""))
+        assertFalse(text.contains("\"passStoreSalt\""))
+        assertFalse(text.contains("\"passCheck\""))
+        assertFalse(text.contains("dev-local-id"))
+        assertFalse(text.contains("dav-app-pass"))
+        assertFalse(text.contains("enc-blob"))
+        assertFalse(text.contains("salt-b64"))
+        assertFalse(text.contains("check-b64"))
+        assertTrue(text.contains("\"$KEY_LAST_SYNC_AT\""))   // 对照组：非本机态键照常导出
+    }
+
+    @Test
+    fun restore_keeps_local_identity_and_sync_settings() = runTest {
+        // F-1：备份（模拟旧版本 App 全表入文件）里的他机身份/凭据不得覆盖本机现值；
+        // 业务数据与业务 settings 照常恢复
+        db.settingDao().put(SettingEntity("deviceId", "dev-local"))
+        db.settingDao().put(SettingEntity(KEY_SYNC_DAV_PASS, "local-dav-pass"))
+        db.settingDao().put(SettingEntity(AndroidPassStore.KEY_SYNC_PASS_ENC, "local-enc"))
+
+        val foreign = """
+            {
+              "formatVersion": 2,
+              "exportedAt": "2026-01-01T00:00:00",
+              "accounts": [
+                {
+                  "id": "acc-1", "name": "现金", "emoji": "💵", "currency": "CNY",
+                  "initialBalanceMinor": 100, "type": 0,
+                  "includeInNet": true, "sortOrder": 0,
+                  "createdAt": 1, "updatedAt": 1, "deviceId": "dev-foreign"
+                }
+              ],
+              "categories": [],
+              "transactions": [],
+              "settings": [
+                { "key": "deviceId", "value": "dev-foreign" },
+                { "key": "syncDavPass", "value": "foreign-dav-pass" },
+                { "key": "syncPassEnc", "value": "foreign-enc" },
+                { "key": "passStoreSalt", "value": "foreign-salt" },
+                { "key": "passCheck", "value": "foreign-check" },
+                { "key": "lastSyncAt", "value": "1700000000000" }
+              ],
+              "currencies": []
+            }
+        """.trimIndent()
+        val f = File(dir, "wumi-backup-foreign.json").apply { writeText(foreign) }
+        mgr.restoreFrom(f)
+
+        // 本机身份与同步配置原样保留（他机值没有进来）
+        assertEquals("dev-local", db.settingDao().get("deviceId"))
+        assertEquals("local-dav-pass", db.settingDao().get(KEY_SYNC_DAV_PASS))
+        assertEquals("local-enc", db.settingDao().get(AndroidPassStore.KEY_SYNC_PASS_ENC))
+        // 本机原先为 null 的键保持缺失（他机的校验盐/校验值不进来）
+        assertEquals(null, db.settingDao().get(AndroidPassStore.KEY_PASS_SALT))
+        assertEquals(null, db.settingDao().get(AndroidPassStore.KEY_PASS_CHECK))
+        // 备份里的业务数据正常恢复（账户 + 业务键）
+        assertEquals(1, db.accountDao().observeAll().first().size)
+        assertEquals("现金", db.accountDao().observeAll().first()[0].name)
+        assertEquals("1700000000000", db.settingDao().get(KEY_LAST_SYNC_AT))
+    }
+
+    @Test
+    fun restore_seeds_device_id_when_missing() = runTest {
+        // F-1 兜底：本机 settings 原本没有 deviceId 时，恢复后以构造注入的 deviceId 补上
+        //（保证设备身份必在），且备份里他机的 deviceId 不会覆盖进来
+        val foreign = """
+            {
+              "formatVersion": 2,
+              "exportedAt": "2026-01-01T00:00:00",
+              "accounts": [],
+              "categories": [],
+              "transactions": [],
+              "settings": [
+                { "key": "deviceId", "value": "dev-foreign" }
+              ],
+              "currencies": []
+            }
+        """.trimIndent()
+        val f = File(dir, "wumi-backup-foreign-no-local-id.json").apply { writeText(foreign) }
+        mgr.restoreFrom(f)
+        assertEquals(dev, db.settingDao().get("deviceId"))
     }
 }

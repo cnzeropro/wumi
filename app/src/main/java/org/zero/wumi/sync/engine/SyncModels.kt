@@ -30,7 +30,7 @@ val SyncJson: Json = Json { encodeDefaults = true }
 @Serializable
 data class Manifest(
     val repoVersion: Int = 1,
-    /** deviceId → 该设备水位 epochMillis（LWW 模糊区判定依据）。 */
+    /** deviceId → 该设备已完整消费的最大 ops 片号（消费水位：增量拉取自此之后起步，未注册设备从 0 消费）。 */
     val devices: Map<String, Long>,
     /** 已存在的最大 ops 片号（seq 与之对齐，1 起递增）。 */
     val opsCursor: Int,
