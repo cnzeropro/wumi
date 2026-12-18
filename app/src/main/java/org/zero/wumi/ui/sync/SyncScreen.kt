@@ -1,6 +1,5 @@
 package org.zero.wumi.ui.sync
 
-import android.text.format.DateUtils
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -43,6 +42,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import org.zero.wumi.util.relativeTimeCn
 
 /**
  * 同步设置页（v0.3 Task 10）：状态卡（未配置/上次同步/失败原因）+ WebDAV 四字段表单
@@ -178,7 +178,8 @@ private fun StatusCard(status: SyncStatus) {
                     Text("同步已开启", style = MaterialTheme.typography.titleMedium)
                     Text(
                         status.lastSyncAt
-                            ?.let { "上次同步 · ${DateUtils.getRelativeTimeSpanString(it)}" }
+                            // 相对时间固定中文（系统 DateUtils 会跟随系统语言输出英文）
+                            ?.let { "上次同步 · ${relativeTimeCn(it)}" }
                             ?: "尚未同步，点击「立即同步」开始",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,

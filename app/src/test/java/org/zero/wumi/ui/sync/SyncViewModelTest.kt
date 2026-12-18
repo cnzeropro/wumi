@@ -160,4 +160,35 @@ class SyncViewModelTest {
         assertFalse(vm.status.value.configured)
         assertEquals("已断开同步，云端数据不受影响", nextMessage())
     }
+
+    @Test
+    fun saveAndTest_clears_last_sync_time_when_repo_changes() = runTest(dispatcher) {
+        advanceUntilIdle()
+        vm.fillForm()
+        vm.saveAndTest().join()
+        assertEquals("连接成功", nextMessage())
+        db.settingDao().put(SettingEntity(KEY_LAST_SYNC_AT, "123")) // 上一个仓库的同步时间
+
+        // 换服务器：旧仓库的「上次同步」不应继续显示在状态卡上
+        vm.update { it.copy(url = "https://other.example.com/dav/") }
+        vm.saveAndTest().join()
+
+        assertNull(db.settingDao().get(KEY_LAST_SYNC_AT))
+        assertNull(vm.status.value.lastSyncAt)
+        assertEquals("https://other.example.com/dav/", db.settingDao().get(KEY_SYNC_URL))
+    }
+
+    @Test
+    fun saveAndTest_keeps_last_sync_time_when_repo_unchanged() = runTest(dispatcher) {
+        advanceUntilIdle()
+        vm.fillForm()
+        vm.saveAndTest().join()
+        assertEquals("连接成功", nextMessage())
+        db.settingDao().put(SettingEntity(KEY_LAST_SYNC_AT, "123"))
+
+        // 同一仓库重新保存（如只改应用密码）：同步时间保留
+        vm.saveAndTest().join()
+
+        assertEquals("123", db.settingDao().get(KEY_LAST_SYNC_AT))
+    }
 }

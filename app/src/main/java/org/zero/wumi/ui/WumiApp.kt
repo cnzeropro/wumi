@@ -13,6 +13,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
@@ -92,8 +93,14 @@ fun WumiApp(undoVm: UndoViewModel = viewModel()) {
                 undoVm.record(txId)
                 scope.launch {
                     // Snackbar 撤销（spec §7.2）：点「撤销」软删发出本 Snackbar 的那一笔（捕获 txId，
-                    // 连续记账时槽位可能已被覆盖，读槽位会删错笔）
-                    val result = snackbar.showSnackbar("已记一笔", actionLabel = "撤销")
+                    // 连续记账时槽位可能已被覆盖，读槽位会删错笔）。
+                    // 必须显式指定时长：Material 3 对带操作按钮的 Snackbar 默认 Indefinite（永不自动消失），
+                    // 提示条会一直停留并堵住后续提示（2026-12-18 实测发现），这里给 10 秒撤销窗口
+                    val result = snackbar.showSnackbar(
+                        "已记一笔",
+                        actionLabel = "撤销",
+                        duration = SnackbarDuration.Long,
+                    )
                     if (result == SnackbarResult.ActionPerformed) undoVm.undo(txId)
                 }
             },

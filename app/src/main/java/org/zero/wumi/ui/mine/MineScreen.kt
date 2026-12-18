@@ -12,8 +12,10 @@ import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 
 /** 我的页：账户管理/分类管理/汇率管理/同步/数据导出入口 + 关于区（应用名、版本、slogan）。 */
@@ -25,6 +27,11 @@ fun MineScreen(
     onOpenSync: () -> Unit = {},
     onOpenExport: () -> Unit = {},
 ) {
+    val context = LocalContext.current
+    // 版本号读自包信息：与 defaultConfig.versionName 保持一致，避免硬编码随发版过期
+    val versionName = remember {
+        runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull().orEmpty()
+    }
     Column(Modifier.fillMaxSize()) {
         ListItem(
             headlineContent = { Text("账户管理") },
@@ -58,7 +65,7 @@ fun MineScreen(
             modifier = Modifier.clickable { onOpenExport() },
         )
         HorizontalDivider()
-        // 关于区沉底：静态文本，v0.1 硬编码版本号（与 defaultConfig.versionName 一致）
+        // 关于区沉底：静态文本，版本号见上方包信息读取
         Spacer(Modifier.weight(1f))
         Column(
             Modifier.fillMaxWidth().padding(24.dp),
@@ -66,7 +73,7 @@ fun MineScreen(
         ) {
             Text("Wumi · 吾米记账", style = MaterialTheme.typography.titleMedium)
             Text(
-                "版本 0.0.1",
+                "版本 $versionName",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

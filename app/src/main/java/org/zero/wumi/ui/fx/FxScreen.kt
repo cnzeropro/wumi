@@ -1,6 +1,5 @@
 package org.zero.wumi.ui.fx
 
-import android.text.format.DateUtils
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
@@ -40,6 +39,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.math.BigDecimal
 import kotlinx.coroutines.launch
 import org.zero.wumi.data.local.entity.CurrencyEntity
+import org.zero.wumi.util.relativeTimeCn
 
 /**
  * 汇率管理页（v0.2 Task 8）：币种列表（1 外币 = ? CNY，相对时间）+ 顶部「立即更新」「自动拉取」。
@@ -105,8 +105,8 @@ private fun FxRow(c: CurrencyEntity, onClick: () -> Unit) {
     ListItem(
         headlineContent = { Text("${c.symbol} ${c.code} ${c.name}") },
         supportingContent = {
-            // 相对时间复用系统 DateUtils（当天/昨天/N 天前等本地化文案）
-            Text("1 ${c.code} = ${c.rateToBase} CNY · ${DateUtils.getRelativeTimeSpanString(c.rateUpdatedAt)}")
+            // 相对时间固定中文（系统 DateUtils 会跟随系统语言输出英文）
+            Text("1 ${c.code} = ${c.rateToBase} CNY · ${relativeTimeCn(c.rateUpdatedAt)}更新")
         },
         modifier = Modifier.clickable(onClick = onClick),
     )

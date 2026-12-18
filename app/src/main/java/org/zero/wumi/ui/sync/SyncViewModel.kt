@@ -108,6 +108,7 @@ class SyncViewModel @Inject constructor(
     /**
      * 保存并测试连接：三键落 settings + 口令填了才存（留空不变）→ 引擎探测（后端按
      * 刚保存的 settings 现场构造）→ Snackbar 报告可达性。
+     * 服务器地址或账号变了，说明换了一个仓库：上一个仓库的「上次同步」时间不再有意义，清掉以免状态卡误导。
      */
     fun saveAndTest(): Job = viewModelScope.launch {
         userActed = true
@@ -118,8 +119,16 @@ class SyncViewModel @Inject constructor(
         }
         _busy.value = true
         try {
-            settingDao.put(SettingEntity(KEY_SYNC_URL, f.url.trim()))
-            settingDao.put(SettingEntity(KEY_SYNC_USER, f.user.trim()))
+            val newUrl = f.url.trim()
+            val newUser = f.user.trim()
+            val repoChanged =
+                settingDao.get(KEY_SYNC_URL).orEmpty() != newUrl || settingDao.get(KEY_SYNC_USER).orEmpty() != newUser
+            if (repoChanged) {
+                settingDao.delete(KEY_LAST_SYNC_AT)
+                _status.value = _status.value.copy(lastSyncAt = null, error = null)
+            }
+            settingDao.put(SettingEntity(KEY_SYNC_URL, newUrl))
+            settingDao.put(SettingEntity(KEY_SYNC_USER, newUser))
             settingDao.put(SettingEntity(KEY_SYNC_DAV_PASS, f.appPass))
             if (f.pass.isNotEmpty()) {
                 passStore.save(f.pass.toCharArray())
