@@ -6,12 +6,14 @@ import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
@@ -208,10 +210,16 @@ class SyncEngine(
         _syncState.value = SyncUiState()
     }
 
-    /** 会话执行与异常→结果映射（状态流包装见 [sync]；语义与拆分前完全一致）。 */
-    private suspend fun doSync(): SyncResult {
-        val pass = passStore.load() ?: return SyncResult.Failed("未配置加密口令")
-        return try {
+    /**
+     * 会话执行与异常→结果映射（状态流包装见 [sync]；语义与拆分前完全一致）。
+     *
+     * 会话体固定跑在 [Dispatchers.Default]：手动同步（立即同步 / 下拉刷新）的调用方是主线程，
+     * 而会话里每个文件的加解密都要做一次 210k 迭代的 PBKDF2，在主线程执行会冻结界面甚至 ANR
+     * （2026-12-18 真机盲区排查发现；后台任务路径本来就在 Default，统一后无行为差异）。
+     */
+    private suspend fun doSync(): SyncResult = withContext(Dispatchers.Default) {
+        val pass = passStore.load() ?: return@withContext SyncResult.Failed("未配置加密口令")
+        try {
             runSession(backendFactory(), pass)
         } catch (e: CancellationException) {
             throw e

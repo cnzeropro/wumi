@@ -219,4 +219,31 @@ class SyncEngineTest {
             dbC.close()
         }
     }
+
+    /** 记录每次后端调用所在线程的后端包装（行为原样委托给内存实现）。 */
+    private class ThreadRecordingBackend(private val inner: SyncBackend) : SyncBackend by inner {
+        val threads = java.util.concurrent.CopyOnWriteArrayList<String>()
+        private fun note() { threads += Thread.currentThread().name }
+
+        override suspend fun get(path: String): FileWithEtag? { note(); return inner.get(path) }
+        override suspend fun put(path: String, bytes: ByteArray, ifMatch: String?): org.zero.wumi.sync.backend.PutResult { note(); return inner.put(path, bytes, ifMatch) }
+        override suspend fun list(path: String): List<org.zero.wumi.sync.backend.RemoteFile> { note(); return inner.list(path) }
+        override suspend fun mkdir(path: String) { note(); inner.mkdir(path) }
+    }
+
+    /**
+     * 会话体不得在调用方线程执行。调用方是 ViewModel 的主线程，而会话里每个文件的加解密都要做
+     * 210k 迭代的 PBKDF2——在主线程跑会让界面冻结甚至 ANR（2026-12-18 真机盲区排查发现）。
+     * 后端调用与会话体的加解密处于同一协程上下文，故以后端调用的线程代表整个会话体。
+     */
+    @Test fun sync_runs_off_the_caller_thread() = runTest {
+        val recording = ThreadRecordingBackend(InMemoryWebDav())
+        val caller = Thread.currentThread().name
+
+        val result = SyncEngine(db, { recording }, passStore, "dev-a").sync()
+
+        assertTrue(result.toString(), result is SyncEngine.SyncResult.Success)
+        assertTrue("会话应产生后端调用", recording.threads.isNotEmpty())
+        assertTrue("会话体不得在调用方线程执行：${recording.threads}", recording.threads.none { it == caller })
+    }
 }

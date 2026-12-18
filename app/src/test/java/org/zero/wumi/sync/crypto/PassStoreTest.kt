@@ -122,4 +122,29 @@ class PassStoreTest {
     private fun assertEquals16(salt: ByteArray) {
         assert(salt.size == 16) { "salt size ${salt.size}" }
     }
+
+    /** 记录每次加解密所在线程的假加密器（Base64 往返，行为与 FakeKeystoreCipher 等价）。 */
+    private class ThreadRecordingCipher : KeystoreCipher {
+        val threads = java.util.concurrent.CopyOnWriteArrayList<String>()
+        private fun note() { threads += Thread.currentThread().name }
+
+        override fun encrypt(plain: ByteArray): String { note(); return Base64.getEncoder().encodeToString(plain) }
+        override fun decrypt(stored: String): ByteArray { note(); return Base64.getDecoder().decode(stored) }
+    }
+
+    /**
+     * 口令存取的加解密不得在调用方线程执行：save 要做一次 210k 迭代的 PBKDF2 派生，load 要走
+     * Keystore，调用方是设置页的主线程（2026-12-18 真机盲区排查发现）。
+     */
+    @Test fun crypto_runs_off_the_caller_thread() = runTest {
+        val cipher = ThreadRecordingCipher()
+        val store = AndroidPassStore(MemSettingDao(), cipher)
+        val caller = Thread.currentThread().name
+
+        store.save("pw".toCharArray())
+        store.load()
+
+        org.junit.Assert.assertTrue("save 与 load 各应触发加解密", cipher.threads.size >= 2)
+        org.junit.Assert.assertTrue("加解密不得在调用方线程执行：${cipher.threads}", cipher.threads.none { it == caller })
+    }
 }

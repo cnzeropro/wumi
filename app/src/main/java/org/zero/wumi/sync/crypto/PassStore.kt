@@ -10,6 +10,8 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.zero.wumi.data.local.dao.SettingDao
 import org.zero.wumi.data.local.entity.SettingEntity
 
@@ -58,13 +60,16 @@ interface KeystoreCipher {
  *
  * 盐每次 save 轮换：settings 中盐/校验值/密文三元组总是同一次 save 的产物，内部自洽；
  * 云端 manifest 比对用的是远端 manifest 自带的盐+校验值，与本地三元组无关（spec §3.2②）。
+ *
+ * 线程：[save] 的口令校验值派生（210k 迭代 PBKDF2）与 [load] 的 Keystore 解密固定跑在
+ * [Dispatchers.Default]——调用方是设置页的主线程，在主线程执行会卡顿（2026-12-18 真机盲区排查发现）。
  */
 class AndroidPassStore(
     private val settingDao: SettingDao,
     private val cipher: KeystoreCipher = AndroidKeystoreCipher(),
 ) : PassStore {
 
-    override suspend fun save(password: CharArray) {
+    override suspend fun save(password: CharArray) = withContext(Dispatchers.Default) {
         val salt = ByteArray(SALT_LEN).also { SecureRandom().nextBytes(it) }
         val previous = settingDao.get(KEY_PASS_SALT)?.let { Base64.getDecoder().decode(it) }
         require(!salt.contentEquals(previous)) { "passStoreSalt did not rotate on save" }
@@ -75,11 +80,12 @@ class AndroidPassStore(
         settingDao.put(SettingEntity(KEY_PASS_SALT, Base64.getEncoder().encodeToString(salt)))
         settingDao.put(SettingEntity(KEY_PASS_CHECK, Base64.getEncoder().encodeToString(check)))
         settingDao.put(SettingEntity(KEY_SYNC_PASS_ENC, cipher.encrypt(String(password).toByteArray(Charsets.UTF_8))))
+        Unit
     }
 
-    override suspend fun load(): CharArray? {
-        val stored = settingDao.get(KEY_SYNC_PASS_ENC) ?: return null
-        return try {
+    override suspend fun load(): CharArray? = withContext(Dispatchers.Default) {
+        val stored = settingDao.get(KEY_SYNC_PASS_ENC) ?: return@withContext null
+        try {
             String(cipher.decrypt(stored), Charsets.UTF_8).toCharArray()
         } catch (e: Exception) {
             // Keystore 密钥失效/密文损坏：静默降级为未记住（不向 UI 泄漏失败细节）；
