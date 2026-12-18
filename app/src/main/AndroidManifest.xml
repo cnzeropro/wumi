@@ -1,6 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- 联网权限：汇率拉取与 WebDAV 同步都依赖它。没有这条声明时 socket 创建会直接抛 EACCES，
+         全部联网功能在真机上不可用（单元测试不走真实权限检查，发现不了） -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <application
         android:name=".WumiApplication"
         android:label="Wumi · 吾米记账"
