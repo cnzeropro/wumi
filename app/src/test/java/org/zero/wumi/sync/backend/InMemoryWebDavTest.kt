@@ -110,6 +110,14 @@ class InMemoryWebDavTest {
     }
 
     @Test
+    fun list_on_absent_directory_returns_empty_list() = runTest {
+        val dav = InMemoryWebDav()
+        // 契约「目录不存在 ≡ 无子项」：与 WebDavBackend 的 PROPFIND 404 语义对齐（M-A）
+        assertTrue(dav.list("/absent").isEmpty())
+        assertTrue(dav.list("/").isEmpty()) // 全空服务器：根也无子项
+    }
+
+    @Test
     fun mkdir_is_idempotent_and_listed_once() = runTest {
         val dav = InMemoryWebDav()
         dav.mkdir("/wumi")

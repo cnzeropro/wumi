@@ -30,17 +30,32 @@ import org.xmlpull.v1.XmlPullParserFactory
  * @param baseUrl 服务根地址（可含路径，如 `https://dav.jianguoyun.com/dav`）
  * @param user Basic Auth 用户名
  * @param pass Basic Auth 密码（应用密码）
- * @param client 注入的 HTTP 客户端（测试可换 base url/超时）；默认 15s 连接、30s 读取超时 + Basic Auth 拦截器
+ * @param baseClient 注入的无凭据基础客户端（连接池/线程池随其共享；测试可换 base url/超时）；
+ *   实例内部经 `newBuilder` 附加本实例凭据的 Basic Auth 拦截器。默认 15s 连接、30s 读取超时
  */
 class WebDavBackend(
     private val baseUrl: String,
     user: String,
     pass: String,
-    private val client: OkHttpClient = defaultClient(user, pass),
+    baseClient: OkHttpClient = defaultBaseClient(),
 ) : SyncBackend {
 
     /** baseUrl 的路径前缀（如 `/dav`，裸域名则为空串）：list 的 href 剥去它得到接口约定的绝对路径。 */
     private val basePath: String = URI(baseUrl).path.trimEnd('/')
+
+    /**
+     * 实例客户端：`newBuilder` 复用 [baseClient] 的连接池与线程池（多账号实例不再各建池），
+     * 仅追加本实例凭据的拦截器（internal 供测试断言池共享与按实例凭据）。
+     */
+    internal val client: OkHttpClient = baseClient.newBuilder()
+        .addInterceptor { chain ->
+            chain.proceed(
+                chain.request().newBuilder()
+                    .header("Authorization", Credentials.basic(user, pass))
+                    .build(),
+            )
+        }
+        .build()
 
     override suspend fun get(path: String): FileWithEtag? = withContext(Dispatchers.IO) {
         val request = Request.Builder().url(url(path)).get().build()
@@ -86,6 +101,8 @@ class WebDavBackend(
         exec(request) { response ->
             when (response.code) {
                 207 -> Unit
+                // 目录不存在 ≡ 无子项（M-A）：全新账号首次配置探测不再假失败
+                404 -> return@exec emptyList()
                 503 -> throw ServerBusyException()
                 else -> throw IOException("PROPFIND $dirPath unexpected status ${response.code}")
             }
@@ -202,18 +219,14 @@ class WebDavBackend(
         /** 服务端不回 ETag 头时的退化 ETag（本地时间戳）。 */
         private fun localEtag(): String = "local-${System.currentTimeMillis()}"
 
-        /** 默认 HTTP 客户端：15s 连接 / 30s 读取超时；Basic Auth 拦截器逐请求注入 Authorization 头。 */
-        internal fun defaultClient(user: String, pass: String): OkHttpClient =
+        /**
+         * 无凭据基础客户端：15s 连接 / 30s 读取超时。DI 单例提供（SyncModule），多账号
+         * backend 实例经 `newBuilder` 派生——连接池全局共享，凭据按实例追加。
+         */
+        internal fun defaultBaseClient(): OkHttpClient =
             OkHttpClient.Builder()
                 .connectTimeout(15, TimeUnit.SECONDS)
                 .readTimeout(30, TimeUnit.SECONDS)
-                .addInterceptor { chain ->
-                    chain.proceed(
-                        chain.request().newBuilder()
-                            .header("Authorization", Credentials.basic(user, pass))
-                            .build(),
-                    )
-                }
                 .build()
     }
 }

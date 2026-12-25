@@ -109,6 +109,12 @@ class SyncEngineTest {
     // ---- ① 首同步：首初始化 + 本地数据上推 ----
 
     @Test
+    fun testConnection_succeeds_on_empty_backend() = runTest {
+        // M-A：全新账号（云端无任何目录）list 返回空而非抛 → 首次「保存并测试连接」可达
+        assertTrue(engine().testConnection())
+    }
+
+    @Test
     fun first_sync_initializes_and_pushes_local() = runTest {
         val seeded = seedTx(2500)
 

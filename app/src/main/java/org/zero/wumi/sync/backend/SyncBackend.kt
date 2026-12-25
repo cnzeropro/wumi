@@ -60,6 +60,9 @@ interface SyncBackend {
 
     /**
      * 列出 [path] 的直接子项（非递归）：文件与子目录（子目录 path 以 `/` 结尾）。
+     *
+     * 契约：目录不存在（如 PROPFIND 404）≡ 无子项——返回空列表而非抛异常
+     * （全新账号首次配置探测可达，M-A 修复）。
      */
     suspend fun list(path: String): List<RemoteFile>
 

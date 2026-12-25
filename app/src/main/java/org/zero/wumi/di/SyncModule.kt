@@ -9,6 +9,7 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import okhttp3.OkHttpClient
 import org.zero.wumi.data.local.WumiDatabase
 import org.zero.wumi.data.local.dao.SettingDao
 import org.zero.wumi.sync.backend.WebDavBackend
@@ -55,6 +56,15 @@ object SyncModule {
     )
 
     /**
+     * 无凭据基础 HTTP 客户端（进程级单例）：连接池与线程池全局共享，所有 WebDAV 后端
+     * 实例经 `newBuilder` 派生各自凭据的客户端——避免每次 sync/testConnection 现场构造
+     * 后端时重复建池。超时基准见 [WebDavBackend.defaultBaseClient]。
+     */
+    @Provides
+    @Singleton
+    fun baseClient(): OkHttpClient = WebDavBackend.defaultBaseClient()
+
+    /**
      * 同步引擎（单例，**不绑定后端**）：WebDAV 后端由引擎的后端工厂在每次
      * sync/testConnection 时按 settings **现场构造**（T8 审查 Important 2 修复——原先的
      * `@Singleton` backend 在进程启动时冻结 settings 快照，设置页保存新配置后旧凭据
@@ -74,6 +84,7 @@ object SyncModule {
         @DeviceId deviceId: String,
         settingDao: SettingDao,
         @ApplicationScope scope: CoroutineScope,
+        baseClient: OkHttpClient,
     ): SyncEngine = SyncEngine(
         db,
         backendFactory = {
@@ -81,6 +92,7 @@ object SyncModule {
                 baseUrl = settingDao.get(KEY_SYNC_URL).orEmpty(),
                 user = settingDao.get(KEY_SYNC_USER).orEmpty(),
                 pass = settingDao.get(KEY_SYNC_DAV_PASS).orEmpty(),
+                baseClient = baseClient,
             )
         },
         passStore = passStore,

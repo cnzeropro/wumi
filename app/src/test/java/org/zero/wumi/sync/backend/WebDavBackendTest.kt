@@ -136,6 +136,13 @@ class WebDavBackendTest {
     }
 
     @Test
+    fun list_propfind_404_returns_empty_list() = runTest {
+        // 全新账号首次配置：PROPFIND 目录不存在 → 404。契约「目录不存在 ≡ 无子项」：返回空而非抛
+        server.enqueue(MockResponse().setResponseCode(404))
+        assertTrue(backend.list("/wumi/").isEmpty())
+    }
+
+    @Test
     fun list_non_207_throws_io_exception() = runTest {
         server.enqueue(MockResponse().setResponseCode(500))
         assertThrows<IOException> { backend.list("/wumi/") }
@@ -155,10 +162,38 @@ class WebDavBackendTest {
     }
 
     @Test
-    fun default_client_timeouts_are_15s_connect_30s_read() {
-        val client = WebDavBackend.defaultClient("user", "pass")
+    fun default_base_client_timeouts_are_15s_connect_30s_read() {
+        val client = WebDavBackend.defaultBaseClient()
         assertEquals(15_000, client.connectTimeoutMillis)
         assertEquals(30_000, client.readTimeoutMillis)
+    }
+
+    @Test
+    fun backends_from_same_base_client_share_connection_pool() {
+        val base = WebDavBackend.defaultBaseClient()
+        val first = WebDavBackend(server.url("/dav").toString(), "user", "pass", base)
+        val second = WebDavBackend(server.url("/dav").toString(), "user2", "pass2", base)
+        // newBuilder 复用引用：池同一实例即全局共享，不再每实例各建连接池（M-A 配套）
+        assertTrue(first.client.connectionPool === base.connectionPool)
+        assertTrue(second.client.connectionPool === base.connectionPool)
+    }
+
+    @Test
+    fun credentials_are_per_instance_over_shared_base_client() = runTest {
+        val base = WebDavBackend.defaultBaseClient()
+        server.enqueue(MockResponse().setResponseCode(200))
+        server.enqueue(MockResponse().setResponseCode(200))
+        WebDavBackend(server.url("/dav").toString(), "u1", "p1", base).get("/a.enc")
+        WebDavBackend(server.url("/dav").toString(), "u2", "p2", base).get("/b.enc")
+        // 共享 baseClient 不串凭据：各实例拦截器注入各自的 Authorization（preemptive）
+        assertEquals(
+            "Basic " + Base64.getEncoder().encodeToString("u1:p1".toByteArray()),
+            server.takeRequest().getHeader("Authorization"),
+        )
+        assertEquals(
+            "Basic " + Base64.getEncoder().encodeToString("u2:p2".toByteArray()),
+            server.takeRequest().getHeader("Authorization"),
+        )
     }
 
     private val BASIC_AUTH: String
