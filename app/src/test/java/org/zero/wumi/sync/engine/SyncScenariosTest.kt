@@ -14,6 +14,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.zero.wumi.data.local.SeedIds
 import org.zero.wumi.data.local.WumiDatabase
 import org.zero.wumi.data.local.WumiDbCallback
 import org.zero.wumi.data.local.entity.AccountEntity
@@ -308,20 +309,26 @@ class SyncScenariosTest {
         }
     }
 
-    // ---- 已知行为实证（T8 审查 Important 1）：种子经快照扩散 ----
+    // ---- 种子经快照收敛（v0.4 确定性种子 id；T8 审查 Important 1 的「双套分类」旧实证已随裁决翻转）----
 
     @Test
-    fun seed_expansion_via_snapshot_known_behavior() = runTest {
+    fun seed_snapshot_merge_converges_with_deterministic_ids() = runTest {
         // 默认种子不经 outbox，但 A 首初始化的「全表快照」含 A 的 14 条种子分类；B 首次同步
-        //（未注册设备）先应用快照 → A 的种子整套扩散进 B，B 出现两套默认分类。
-        // v0.4 裁决：确定性种子 id 或快照过滤。
+        //（未注册设备）先应用快照。确定性种子 id（v0.4 spec §2）使 A、B 种子同 id 同内容，
+        // LWW 合并幂等——uuid7 时代「14 自带 + 14 经快照扩散 = 28 条两套分类」已根除。
         val dbA = newDb("dev-a")
         val dbB = newDb("dev-b")
         try {
             assertEquals(SyncEngine.SyncResult.Success, engine(dbA, "dev-a").sync()) // A 首初始化：快照含种子
             assertEquals(14, dbB.categoryDao().allForBackup().size) // B 自带种子（onOpen 幂等触发）
             assertEquals(SyncEngine.SyncResult.Success, engine(dbB, "dev-b").sync()) // B 应用 A 快照
-            assertEquals("14 自带 + 14 经快照扩散", 28, dbB.categoryDao().allForBackup().size)
+            // 同 id 幂等合并：仍是 14 条，且与 A 的种子 id 集完全一致（确定性派生的直接证据）
+            assertEquals(14, dbB.categoryDao().allForBackup().size)
+            assertEquals(
+                dbA.categoryDao().allForBackup().map { it.id }.toSet(),
+                dbB.categoryDao().allForBackup().map { it.id }.toSet(),
+            )
+            assertTrue(dbB.categoryDao().allForBackup().all { SeedIds.isSeedId(it.id) })
             // 对照：币种以 code 为主键合并，不随快照翻倍
             assertEquals(21, dbB.currencyDao().allForBackup().size)
         } finally {

@@ -1,7 +1,6 @@
 package org.zero.wumi.data.local
 
 import org.zero.wumi.data.local.entity.CurrencyEntity
-import org.zero.wumi.util.uuid7
 
 /**
  * 预置币种种子（v0.2 多币种）：CNY 基准 + 20 常用外币的缺省汇率。
@@ -38,11 +37,11 @@ object DefaultFx {
     /** 无小数位的币种（最小单位即 1 元），缺省 2 位。 */
     private val decimals = mapOf("JPY" to 0, "KRW" to 0, "VND" to 0)
 
-    /** 生成全部 21 条种子币种，id 用 UUIDv7 保证同毫秒唯一（与分类种子同法）。 */
+    /** 生成全部 21 条种子币种，id 用 [SeedIds] 确定性派生（与分类种子同法，跨设备同 id）。 */
     fun defs(now: Long, deviceId: String): List<CurrencyEntity> = rates.map { (code, def) ->
         CurrencyEntity(
             code, def.first, def.second, decimals[code] ?: 2, def.third,
-            rateUpdatedAt = now, id = uuid7(now), createdAt = now, updatedAt = now,
+            rateUpdatedAt = now, id = SeedIds.currency(code), createdAt = now, updatedAt = now,
             deletedAt = null, deviceId = deviceId,
         )
     }
