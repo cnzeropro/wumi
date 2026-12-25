@@ -30,6 +30,7 @@ import org.zero.wumi.di.KEY_LAST_SYNC_AT
 import org.zero.wumi.di.KEY_SYNC_URL
 import org.zero.wumi.sync.backend.PutResult
 import org.zero.wumi.sync.backend.RemoteFile
+import org.zero.wumi.sync.backend.ServerBusyException
 import org.zero.wumi.sync.backend.SyncBackend
 import org.zero.wumi.sync.crypto.CryptoEngine
 import org.zero.wumi.sync.crypto.PassStore
@@ -130,6 +131,14 @@ class SyncEngine(
     /** 会话在途标志（手动/Worker/防抖自动全路径共用）：同一时刻只允许一个会话，防撞 manifest 乐观锁。 */
     private val syncing = AtomicBoolean(false)
 
+    /** 连续 503 计数（会话成功清零）：驱动防抖窗口递增与当日冷却门禁。会话线程写、调度线程读，@Volatile 保可见性。 */
+    @Volatile
+    private var busyCount = 0
+
+    /** 首次进入 503 的时刻（epochMillis）：24h 冷却窗口起点（busyCount 归零后再次限流时重新起算）。 */
+    @Volatile
+    private var busySince = 0L
+
     init {
         // 设置页历史写过的 lastSyncAt 异步回填状态（构造不做 I/O）；未装配 scope/settings 时跳过
         if (scope != null && settings != null) {
@@ -145,6 +154,7 @@ class SyncEngine(
      * 执行一次完整同步会话（幂等：重复执行收敛到同一终态）。
      *
      * 失败语义：口令未配置/错误 → [SyncResult.Failed]；网络层（IOException）→ [SyncResult.Offline]；
+     * 服务端限流（[ServerBusyException]）→ [SyncResult.Failed]（busyCount 递增驱动退避，成功后清零）；
      * 分片损坏（GCM 失败/JSON 畸形）→ 跳过该片继续，不致整体失败（spec §5）。
      *
      * 状态流（Task 11）：进入即置 SYNCING；终态落 OK（同时把最近同步时间写回 settings，
@@ -167,6 +177,7 @@ class SyncEngine(
             }
             when (result) {
                 is SyncResult.Success -> {
+                    busyCount = 0 // 会话成功：503 退避计数与冷却窗口一并复位
                     val now = clock()
                     settings?.put(SettingEntity(KEY_LAST_SYNC_AT, now.toString()))
                     _syncState.value = SyncUiState(Phase.OK, lastOkAt = now, reason = null)
@@ -186,15 +197,20 @@ class SyncEngine(
      * 通过才调 [sync]。「已有会话在途」门禁内移至 [sync] 入口 CAS：撞锁返回的 Failed 不写
      * 状态流，此处直接忽略结果即可（角标语义不受污染，outbox 残留由下个触发点补推）。
      *
-     * @param debounceMs 防抖窗口：业务写入用默认 [WRITE_DEBOUNCE_MS]，回前台用 [FOREGROUND_DEBOUNCE_MS]
-     * @return 排期任务；合并进既有窗口或未装配 scope 时为 null
+     * @param debounceMs 防抖窗口：业务写入用默认 [WRITE_DEBOUNCE_MS]，回前台用 [FOREGROUND_DEBOUNCE_MS]；
+     *   busyCount > 0（503 退避中）时改用 [busyDebounceMs] 的递增窗口
+     * @return 排期任务；合并进既有窗口、当日冷却静默或未装配 scope 时为 null
      */
     fun scheduleSyncIfDirty(debounceMs: Long = WRITE_DEBOUNCE_MS): Job? {
+        // 冷却门禁最先：连续 ≥3 次 503 且 24h 内 → 当日静默不排期（无排期任务，24h 过后自然恢复）
+        if (busyCooldownActive(busyCount, busySince, clock())) return null
         val s = scope ?: return null
         if (!scheduled.compareAndSet(false, true)) return null // 已在防抖窗口：合并请求
         return s.launch {
+            // 503 退避：busy 期间窗口改用递增值；无 busy 保持调用方窗口（回前台 5s 语义不变）
+            val window = if (busyCount > 0) busyDebounceMs(busyCount) else debounceMs
             try {
-                delay(debounceMs)
+                delay(window)
             } finally {
                 scheduled.set(false)
             }
@@ -223,6 +239,11 @@ class SyncEngine(
             runSession(backendFactory(), pass)
         } catch (e: CancellationException) {
             throw e
+        } catch (e: ServerBusyException) {
+            // 503 限流：计数递增（首次记冷却起点），映射为可自动重试的失败——防抖窗口随 busyCount 递增
+            busyCount += 1
+            if (busyCount == 1) busySince = clock()
+            SyncResult.Failed("服务端限流，稍后自动重试")
         } catch (e: IOException) {
             SyncResult.Offline
         } catch (e: WrongPassException) {
@@ -530,6 +551,20 @@ class SyncEngine(
 
         /** 回前台触发防抖窗口（5s，避开切回应用的瞬时连发）。 */
         const val FOREGROUND_DEBOUNCE_MS = 5_000L
+
+        /** 503 当日冷却窗口：连续 ≥3 次限流后静默 24h。 */
+        private const val BUSY_DAY_MS = 24 * 3_600_000L
+
+        /** 503 退避的递增防抖窗口：0 次→默认写入防抖、1 次→1 分钟、≥2 次→5 分钟。 */
+        fun busyDebounceMs(busyCount: Int): Long = when (busyCount) {
+            0 -> WRITE_DEBOUNCE_MS
+            1 -> 60_000L
+            else -> 300_000L
+        }
+
+        /** 503 当日冷却门禁：连续 ≥3 次限流且距首次限流不足 24h → 自动同步静默。 */
+        fun busyCooldownActive(busyCount: Int, busySince: Long, now: Long): Boolean =
+            busyCount >= 3 && now - busySince < BUSY_DAY_MS
 
         const val OPS_DIR = "$ROOT/ops"
 

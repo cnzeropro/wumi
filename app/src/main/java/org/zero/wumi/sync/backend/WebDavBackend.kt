@@ -48,6 +48,7 @@ class WebDavBackend(
             when (response.code) {
                 200 -> FileWithEtag(response.body?.bytes() ?: ByteArray(0), response.header("ETag") ?: localEtag())
                 404 -> null
+                503 -> throw ServerBusyException()
                 else -> throw IOException("GET $path unexpected status ${response.code}")
             }
         }
@@ -68,6 +69,7 @@ class WebDavBackend(
                     // 200：RFC 4918 允许的带回显成功响应（T5 审查 Minor 2）
                     200, 201, 204 -> PutResult.Ok(response.header("ETag") ?: localEtag())
                     412 -> PutResult.Conflict
+                    503 -> throw ServerBusyException()
                     else -> throw IOException("PUT $path unexpected status ${response.code}")
                 }
             }
@@ -82,8 +84,10 @@ class WebDavBackend(
             .method("PROPFIND", PROPFIND_BODY.toRequestBody(XML_MEDIA_TYPE))
             .build()
         exec(request) { response ->
-            if (response.code != 207) {
-                throw IOException("PROPFIND $dirPath unexpected status ${response.code}")
+            when (response.code) {
+                207 -> Unit
+                503 -> throw ServerBusyException()
+                else -> throw IOException("PROPFIND $dirPath unexpected status ${response.code}")
             }
             // 自身条目过滤：selfPath 与 parseMultistatus 输出同坐标系（都经 remotePath 剥 basePath），
             // 否则 basePath 非空时等值分支永不触发（T5 审查 Minor 1）
