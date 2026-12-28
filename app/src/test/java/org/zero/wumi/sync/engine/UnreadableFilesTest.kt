@@ -20,6 +20,7 @@ import org.zero.wumi.sync.backend.Fault
 import org.zero.wumi.sync.backend.FileWithEtag
 import org.zero.wumi.sync.backend.InMemoryWebDav
 import org.zero.wumi.sync.backend.SyncBackend
+import org.zero.wumi.sync.engine.SyncEngine.Companion.MANIFEST_PATH
 import org.zero.wumi.sync.engine.SyncEngine.Companion.ROOT
 
 /**
@@ -222,12 +223,13 @@ class UnreadableFilesTest {
 
         // 会话 4：计满 3 次 → 放弃；已放弃视为已了结 → 同会话压实放行
         assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
-        assertEquals(setOf(bad), readAbandonedOf(db))
         val manifest = decodeManifestOf(backend, pass)
         assertTrue("放弃后压实放行: ${manifest.shards}", manifest.shards.isEmpty())
         assertEquals(1, manifest.latestSnapshots.size)
         assertEquals(emptySet<String>(), readConsumedOf(db)) // 压实后本地进度重置
         assertEquals(manifest.latestSnapshots.toSet(), readSeenOf(db))
+        // 坏片已随压实离开清单 → 收尾裁剪把放弃集合清空（日后重新登记会重新纳入拉取）
+        assertEquals("离开清单后放弃集合裁剪", emptySet<String>(), readAbandonedOf(db))
     }
 
     // ---- 7 坏快照同理：3 次放弃后不再阻塞压实 ----
@@ -244,12 +246,12 @@ class UnreadableFilesTest {
         try {
             val engineB = engine(dbB, "dev-b")
             repeat(3) { assertEquals(SyncEngine.SyncResult.Success, engineB.sync()) }
-            assertEquals(setOf(snapA), readAbandonedOf(dbB))
 
             val manifest = decodeManifestOf(backend, pass)
             assertTrue("坏快照放弃后压实放行: ${manifest.shards}", manifest.shards.isEmpty())
             assertEquals(1, manifest.latestSnapshots.size)
             assertEquals("B 的 seen 重置为新快照", manifest.latestSnapshots.toSet(), readSeenOf(dbB))
+            assertEquals("离开清单后放弃集合裁剪", emptySet<String>(), readAbandonedOf(dbB))
         } finally {
             dbB.close()
         }
@@ -332,6 +334,50 @@ class UnreadableFilesTest {
             assertEquals(mapOf(shard2 to 1), readUnreadableFailuresOf(dbB))
             assertTrue("完好片正常记账", readConsumedOf(dbB).contains(shard1))
             assertFalse("坏片不记账", readConsumedOf(dbB).contains(shard2))
+        } finally {
+            dbB.close()
+        }
+    }
+
+    // ---- 10 notice 生命周期：置位 / 离线不改写 / 离开清单清空 / resetState ----
+
+    @Test
+    fun notice_set_while_abandoned_file_in_manifest_and_clears_when_leaving() = runTest {
+        // 两片 ≤ KEEP_SHARDS：放弃后不会触发本机压实，坏片留在清单里——notice 持续可见的前提
+        seedTx(100, database = db)
+        engine().sync()
+        seedTx(200, now = 2L, database = db)
+        engine().sync()
+        val bad = decodeManifestOf(backend, pass).shards[1]
+        corruptCloudFile(backend, pass, bad)
+
+        val dbB = newPeerDb()
+        try {
+            val engineB = engine(dbB, "dev-b")
+            assertNull("初始无警告", engineB.syncState.value.notice)
+            repeat(2) {
+                assertEquals(SyncEngine.SyncResult.Success, engineB.sync())
+                assertNull("未放弃前不置位", engineB.syncState.value.notice)
+            }
+            assertEquals(SyncEngine.SyncResult.Success, engineB.sync()) // 第 3 次：放弃且仍在清单
+            assertEquals("放弃且仍在清单 → 置位", SyncEngine.NOTICE_UNREADABLE, engineB.syncState.value.notice)
+
+            // Failed / Offline 会话不改写警告
+            backend.fault = Fault.Offline
+            assertEquals(SyncEngine.SyncResult.Offline, engineB.sync())
+            assertEquals("离线会话不改写", SyncEngine.NOTICE_UNREADABLE, engineB.syncState.value.notice)
+            backend.fault = Fault.None
+
+            // 文件离开清单（他机压实改写清单）→ 下个会话清空
+            val compacted = decodeManifestOf(backend, pass).copy(shards = listOf(decodeManifestOf(backend, pass).shards[0]))
+            backend.put(MANIFEST_PATH, encryptForCloud(SyncJson.encodeToString(compacted), pass), null)
+            assertEquals(SyncEngine.SyncResult.Success, engineB.sync())
+            assertNull("文件离开清单 → 清空", engineB.syncState.value.notice)
+            assertEquals("放弃集合随裁剪移除", emptySet<String>(), readAbandonedOf(dbB))
+
+            // resetState 清除
+            engineB.resetState()
+            assertNull(engineB.syncState.value.notice)
         } finally {
             dbB.close()
         }

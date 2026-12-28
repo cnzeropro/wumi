@@ -110,7 +110,8 @@ fun OverviewScreen(onOpenTx: (String) -> Unit = {}, onOpenSync: () -> Unit = {},
 
 /**
  * 同步角标（Task 11）：SYNCING 小进度圈 / OK「✓ 已同步」/ OFFLINE「离线」/ FAILED 红点
- * （失败原因略，进同步设置页查看）；点击整体跳同步设置页。
+ * （失败原因略，进同步设置页查看）；点击整体跳同步设置页。v0.4 §4：OK 且存在不可读
+ * 警告时改显「⚠ 部分数据无法读取」（error 色）——其余数据照常同步，警告持续可见。
  */
 @Composable
 private fun SyncBadge(state: SyncEngine.SyncUiState, onOpen: () -> Unit) {
@@ -123,7 +124,11 @@ private fun SyncBadge(state: SyncEngine.SyncUiState, onOpen: () -> Unit) {
     ) {
         when (state.phase) {
             SyncEngine.Phase.SYNCING -> CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-            SyncEngine.Phase.OK -> Text("✓ 已同步", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            SyncEngine.Phase.OK -> if (state.notice != null) {
+                Text("⚠ 部分数据无法读取", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.error)
+            } else {
+                Text("✓ 已同步", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             SyncEngine.Phase.OFFLINE -> Text("离线", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             SyncEngine.Phase.FAILED -> Box(Modifier.size(8.dp).background(MaterialTheme.colorScheme.error, CircleShape))
             SyncEngine.Phase.IDLE -> Unit // 调用侧已过滤，兜底不渲染

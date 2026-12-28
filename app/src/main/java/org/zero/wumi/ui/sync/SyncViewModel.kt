@@ -41,11 +41,15 @@ data class SyncFormState(
     val passStored: Boolean = false,
 )
 
-/** 状态卡数据：未配置 / 上次同步时间 / 最近一次同步失败原因（成功即清空）。 */
+/**
+ * 状态卡数据：未配置 / 上次同步时间 / 最近一次同步失败原因（成功即清空）/ 不可读警告
+ * （spec §4：云端存在已放弃的不可读文件，随引擎状态流回显，非失败态下追加显示）。
+ */
 data class SyncStatus(
     val configured: Boolean = false,
     val lastSyncAt: Long? = null,
     val error: String? = null,
+    val notice: String? = null,
 )
 
 /**
@@ -100,6 +104,8 @@ class SyncViewModel @Inject constructor(
                 _status.value = SyncStatus(
                     configured = f.url.isNotEmpty(),
                     lastSyncAt = settingDao.get(KEY_LAST_SYNC_AT)?.toLongOrNull(),
+                    // 不可读警告随引擎状态流回显（引擎 init 保守置位 / 上次成功会话结算）
+                    notice = engine.syncState.value.notice,
                 )
             }
         }
@@ -158,7 +164,11 @@ class SyncViewModel @Inject constructor(
         }
     }
 
-    /** 立即同步：引擎会话式同步（结果映射 Snackbar）；成功后从引擎状态回显最近同步时间（KEY_LAST_SYNC_AT 只由引擎写）。 */
+    /**
+     * 立即同步：引擎会话式同步（结果映射 Snackbar）；成功后从引擎状态回显最近同步时间与
+     * 不可读警告（KEY_LAST_SYNC_AT 只由引擎写）。手动同步成功且警告非空时 Snackbar 额外
+     * 提示一次（自动同步只靠角标与状态卡，不弹提示）。
+     */
     fun syncNow(): Job = viewModelScope.launch {
         if (_form.value.url.isBlank()) {
             _message.send("请先保存同步配置")
@@ -169,8 +179,9 @@ class SyncViewModel @Inject constructor(
             when (val r = engine.sync()) {
                 is SyncEngine.SyncResult.Success -> {
                     // 引擎在 sync() 成功时已写 settings 并把时刻放进 syncState——此处只回显，不再双写
-                    _status.value = _status.value.copy(lastSyncAt = engine.syncState.value.lastOkAt, error = null)
-                    _message.send("同步完成")
+                    val notice = engine.syncState.value.notice
+                    _status.value = _status.value.copy(lastSyncAt = engine.syncState.value.lastOkAt, error = null, notice = notice)
+                    _message.send(if (notice != null) "同步完成，但云端存在无法读取的同步数据" else "同步完成")
                 }
                 is SyncEngine.SyncResult.Offline -> {
                     _status.value = _status.value.copy(error = "网络不可用")

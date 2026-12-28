@@ -189,11 +189,16 @@ class SyncEngine(
      * @param phase 当前相位；IDLE 不出角标（未配置用户零打扰）
      * @param lastOkAt 最近一次成功同步的时间戳（epochMillis；初始从 settings `lastSyncAt` 回填）
      * @param reason FAILED 时的中文原因（直供 UI）
+     * @param notice OK 相位的持续警告（当前仅 [NOTICE_UNREADABLE]，spec §4）：放弃集合中
+     *   仍有文件在已确认清单里时置位，文件离开清单即清空。失败/离线会话不改写（保留旧值，
+     *   下次成功会话校正）；[resetState] 连同整个状态流一并清除；init 的异步回填在放弃
+     *   集合非空时保守先置（下次会话按清单实况校正）
      */
     data class SyncUiState(
         val phase: Phase = Phase.IDLE,
         val lastOkAt: Long? = null,
         val reason: String? = null,
+        val notice: String? = null,
     )
 
     /** 同步相位：IDLE 未动（未配置或会话之间）/ SYNCING 会话中 / OK·OFFLINE·FAILED 终态。 */
@@ -233,12 +238,23 @@ class SyncEngine(
     /** settings 未装配时的放弃集合内存镜像。 */
     private var memAbandonedFiles: Set<String> = emptySet()
 
+    /**
+     * 最近一次成功会话结算出的不可读警告（[NOTICE_UNREADABLE] 或 null）：[sync] 成功落状态流
+     * 时读取；失败/离线会话不改写，[resetState] 清除。会话协程内写、sync() 同协程读。
+     */
+    private var pendingNotice: String? = null
+
     init {
         // 设置页历史写过的 lastSyncAt 异步回填状态（构造不做 I/O）；未装配 scope/settings 时跳过
         if (scope != null && settings != null) {
             scope.launch {
                 settings.get(KEY_LAST_SYNC_AT)?.toLongOrNull()?.let { last ->
                     _syncState.value = _syncState.value.copy(lastOkAt = last)
+                }
+                // 放弃集合非空 → 保守先置警告（构造处无法核对清单实况；下次会话按
+                // 「仍在已确认清单里」置 / 清，spec §4）
+                if (loadAbandonedFiles().isNotEmpty()) {
+                    _syncState.value = _syncState.value.copy(notice = NOTICE_UNREADABLE)
                 }
             }
         }
@@ -276,7 +292,8 @@ class SyncEngine(
                     busyCount = 0 // 会话成功：503 退避计数与冷却窗口一并复位
                     val now = clock()
                     settings?.put(SettingEntity(KEY_LAST_SYNC_AT, now.toString()))
-                    _syncState.value = SyncUiState(Phase.OK, lastOkAt = now, reason = null)
+                    // notice 由会话收尾结算（settleUnreadableNotice）：失败/离线会话保留旧值
+                    _syncState.value = SyncUiState(Phase.OK, lastOkAt = now, reason = null, notice = pendingNotice)
                 }
                 SyncResult.Offline -> _syncState.value = _syncState.value.copy(phase = Phase.OFFLINE)
                 is SyncResult.Failed -> _syncState.value = _syncState.value.copy(phase = Phase.FAILED, reason = result.reason)
@@ -319,7 +336,7 @@ class SyncEngine(
     /** 同步是否已配置（syncUrl 非空）：自动触发与下拉刷新的统一门禁；未装配 settings 视为未配置。 */
     suspend fun isConfigured(): Boolean = !settings?.get(KEY_SYNC_URL).isNullOrBlank()
 
-    /** 断开同步后清空状态流（角标回到隐藏态）；本机进度态键由设置页断开流程删除。 */
+    /** 断开同步后清空状态流（角标回到隐藏态，不可读警告一并清除）；本机进度态键由设置页断开流程删除。 */
     fun resetState() {
         _syncState.value = SyncUiState()
     }
@@ -488,15 +505,15 @@ class SyncEngine(
             if (next == manifest) {
                 // 读即确认：清单已含本机全部登记项，直接收尾（含压实——只读设备也能推进）
                 finalizeRegistration(packedSeqs, newShards, pendingOwnSnapshot, consumed, seen, reconcile, hasUnregisteredOrphans)
-                compactIfNeeded(backend, pass, manifest, consumed, seen)
-                trimAbandonedFiles(manifest, orphans)
+                val compacted = compactIfNeeded(backend, pass, manifest, consumed, seen)
+                settleUnreadableNotice(compacted ?: manifest, orphans)
                 return SyncResult.Success
             }
             when (backend.put(MANIFEST_PATH, encrypt(pass, SyncJson.encodeToString(next)), file.etag)) {
                 is PutResult.Ok -> {
                     finalizeRegistration(packedSeqs, newShards, pendingOwnSnapshot, consumed, seen, reconcile, hasUnregisteredOrphans)
-                    compactIfNeeded(backend, pass, next, consumed, seen)
-                    trimAbandonedFiles(next, orphans)
+                    val compacted = compactIfNeeded(backend, pass, next, consumed, seen)
+                    settleUnreadableNotice(compacted ?: next, orphans)
                     return SyncResult.Success
                 }
                 is PutResult.Conflict -> continue // outbox 未删、分片名仍有效 → 下一轮追加登记
@@ -813,6 +830,10 @@ class SyncEngine(
      * 无需再拉）；其他设备看到清单变化拉新快照，旧已见记录因不在新清单里自然失效。
      * Conflict 重读再试（快照名唯一，上一张成无害孤儿）；**不删除云端旧分片与旧快照**：
      * 不在清单里即不会被拉取，属云端垃圾，清理留待 v1.0 的 delete 原语。
+     *
+     * @return 压实成功后的新清单（shards=[]、latestSnapshots=[新快照]）；未压实或失败返回
+     *   null——调用方以它结算不可读警告（压实会把放弃文件移出清单，警告应随之下，spec §4）
+     * 不在清单里即不会被拉取，属云端垃圾，清理留待 v1.0 的 delete 原语。
      */
     private suspend fun compactIfNeeded(
         backend: SyncBackend,
@@ -820,17 +841,17 @@ class SyncEngine(
         known: Manifest,
         consumed: MutableSet<String>,
         seen: MutableSet<String>,
-    ) {
+    ): Manifest? {
         try {
-            if (known.shards.size <= KEEP_SHARDS) return // 快速路径：会话内已见清单远未达阈值
+            if (known.shards.size <= KEEP_SHARDS) return null // 快速路径：会话内已见清单远未达阈值
             val abandoned = loadAbandonedFiles()
             repeat(COMPACT_ATTEMPTS) {
-                val file = backend.get(MANIFEST_PATH) ?: return
+                val file = backend.get(MANIFEST_PATH) ?: return null
                 val manifest = decodeManifest(pass, file.bytes)
-                if (manifest.shards.size <= KEEP_SHARDS) return
+                if (manifest.shards.size <= KEEP_SHARDS) return null
                 // 已放弃的文件视为已了结（§4）：不阻塞压实（见 KDoc 前置段）
-                if (!manifest.shards.all { it in consumed || it in abandoned }) return
-                if (!manifest.latestSnapshots.all { it in seen || it in abandoned }) return
+                if (!manifest.shards.all { it in consumed || it in abandoned }) return null
+                if (!manifest.latestSnapshots.all { it in seen || it in abandoned }) return null
                 val newSnap = putSnapshot(backend, pass, collectSnapshotEntities())
                 val next = manifest.copy(shards = emptyList(), latestSnapshots = listOf(newSnap))
                 when (backend.put(MANIFEST_PATH, encrypt(pass, SyncJson.encodeToString(next)), file.etag)) {
@@ -840,7 +861,7 @@ class SyncEngine(
                         seen += newSnap
                         persistConsumedShards(consumed)
                         persistSeenSnapshots(seen)
-                        return
+                        return next
                     }
                     is PutResult.Conflict -> Unit
                 }
@@ -850,6 +871,7 @@ class SyncEngine(
         } catch (_: Exception) {
             // 压实是尽力而为：任何失败不影响本次同步已交付的数据正确性
         }
+        return null
     }
 
     // ---- 本机进度态读写（settings 装配时持久，否则驻内存退化） ----
@@ -936,16 +958,23 @@ class SyncEngine(
     }
 
     /**
-     * 收尾裁剪放弃集合（§4）：只保留「仍在已确认清单或本轮对账孤儿里」的文件——离开清单
-     * 与目录列表的放弃文件移除，日后若被重新登记/重新上传会重新纳入拉取（数据幂等，重新
-     * 计 3 次失败再放弃）。放在两个 Success 出口（读即确认 / CAS 成功）的压实之后调用。
+     * 收尾结算放弃集合与不可读警告（§4，两个 Success 出口在压实之后调用）：
+     * ① 裁剪——只保留「仍在已确认清单或本轮对账孤儿里」的文件，离开清单与目录列表的放弃
+     *   文件移除，日后若被重新登记会重新纳入拉取（数据幂等，重新计 3 次失败再放弃）；
+     * ② 置 / 清 [pendingNotice]——「裁剪后的放弃集合中仍有文件在已确认清单里」即置
+     *   [NOTICE_UNREADABLE]，否则清空；[sync] 成功时写入状态流，清单里不再有已放弃
+     *   文件时警告自动消失（spec §4）。
      */
-    private suspend fun trimAbandonedFiles(confirmed: Manifest, orphans: UnlistedFiles) {
+    private suspend fun settleUnreadableNotice(confirmed: Manifest, orphans: UnlistedFiles) {
         val abandoned = loadAbandonedFiles()
-        if (abandoned.isEmpty()) return
+        if (abandoned.isEmpty()) {
+            pendingNotice = null
+            return
+        }
         val anchored = (confirmed.shards + confirmed.latestSnapshots + orphans.shards + orphans.snapshots).toSet()
         val trimmed = abandoned.filterTo(mutableSetOf()) { it in anchored }
         if (trimmed.size != abandoned.size) persistAbandonedFiles(trimmed)
+        pendingNotice = if (trimmed.any { it in confirmed.shards || it in confirmed.latestSnapshots }) NOTICE_UNREADABLE else null
     }
 
     // ---- 快照与工具 ----
@@ -1047,6 +1076,9 @@ class SyncEngine(
 
         /** 同一文件累计失败会话数达到该值即放弃，不再拉取（spec §4）。 */
         const val MAX_READ_FAILURES = 3
+
+        /** 云端存在已放弃的不可读文件且仍在清单里时的持续警告文案（spec §4 用户可见）。 */
+        const val NOTICE_UNREADABLE = "云端存在无法读取的同步数据"
 
         /** ops 分片容量上限（spec §3.1 ≤500 条/片）。 */
         private const val SHARD_MAX_ENTITIES = 500

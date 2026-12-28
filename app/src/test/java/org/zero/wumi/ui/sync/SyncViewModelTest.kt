@@ -32,6 +32,7 @@ import org.zero.wumi.di.KEY_SYNC_URL
 import org.zero.wumi.di.KEY_SYNC_USER
 import org.zero.wumi.sync.backend.Fault
 import org.zero.wumi.sync.backend.InMemoryWebDav
+import org.zero.wumi.sync.crypto.CryptoEngine
 import org.zero.wumi.sync.crypto.PassStore
 import org.zero.wumi.sync.engine.KEY_ABANDONED_FILES
 import org.zero.wumi.sync.engine.KEY_CONSUMED_SHARDS
@@ -39,7 +40,10 @@ import org.zero.wumi.sync.engine.KEY_PUSH_SEQ
 import org.zero.wumi.sync.engine.KEY_RECONCILE_PENDING
 import org.zero.wumi.sync.engine.KEY_SEEN_SNAPSHOTS
 import org.zero.wumi.sync.engine.KEY_UNREADABLE_FAILURES
+import org.zero.wumi.sync.engine.Manifest
 import org.zero.wumi.sync.engine.SyncEngine
+import org.zero.wumi.sync.engine.SyncJson
+import org.zero.wumi.sync.engine.SyncEngine.Companion.MANIFEST_PATH
 
 /**
  * 同步设置页 ViewModel 测试（v0.3 Task 10）：保存并测试连接 / 配置持久化回读 / 断开清除。
@@ -288,5 +292,41 @@ class SyncViewModelTest {
         assertNotNull("同步成功后引擎应有 lastOkAt", lastOk)
         assertEquals(lastOk, vm.status.value.lastSyncAt)
         assertNull(vm.status.value.error)
+    }
+
+    @Test
+    fun syncNow_notice_reports_snackbar_and_status_follows_engine() = runTest(dispatcher) {
+        advanceUntilIdle()
+        // 云端放一份清单，含一个已放弃的坏分片路径 → settings 装配的引擎会话成功即置 notice
+        val pass = "notice-test-口令".toCharArray()
+        passStore.pass = pass
+        val abandoned = "ops/0001-deadbeef-0123456789abcdef.json.enc"
+        val manifestJson = SyncJson.encodeToString(
+            Manifest(
+                shards = listOf(abandoned),
+                devices = mapOf("dev-test" to 1L),
+                // passCheck 盐与引擎 PASS_CHECK_SALT 同源（跨设备确定性校验值）
+                passCheck = java.util.Base64.getEncoder()
+                    .encodeToString(CryptoEngine.passCheckValue(pass, "wumi-manifest-passcheck-v1".toByteArray())),
+            ),
+        )
+        backend.put(MANIFEST_PATH, CryptoEngine.encrypt(manifestJson.toByteArray(Charsets.UTF_8), pass), null)
+        db.settingDao().put(SettingEntity(KEY_ABANDONED_FILES, """["$abandoned"]"""))
+
+        val settingsEngine = SyncEngine(db, { backend }, passStore, "dev-test", clock = { 1_234L }, settings = db.settingDao())
+        // URL 先落 settings：vm2 的 init 慢读回填表单，syncNow 的表单门禁确定性通过
+        db.settingDao().put(SettingEntity(KEY_SYNC_URL, "https://dav.example.com/dav/"))
+        val vm2 = SyncViewModel(settingDao = db.settingDao(), passStore = passStore, engine = settingsEngine, context = ApplicationProvider.getApplicationContext())
+        vm2.syncConfig.first { it.url.isNotEmpty() } // 等 init 回填完成，避免与表单门禁竞态
+
+        vm2.syncNow().join()
+        assertEquals("同步完成，但云端存在无法读取的同步数据", vm2.message.first())
+        assertEquals("SyncStatus.notice 跟随引擎状态", SyncEngine.NOTICE_UNREADABLE, vm2.status.value.notice)
+        assertNull(vm2.status.value.error)
+
+        // 刷新路径：新 VM 的 init 慢读也从引擎状态回显 notice
+        val vm3 = SyncViewModel(settingDao = db.settingDao(), passStore = passStore, engine = settingsEngine, context = ApplicationProvider.getApplicationContext())
+        vm3.status.first { it.notice != null }
+        assertEquals(SyncEngine.NOTICE_UNREADABLE, vm3.status.value.notice)
     }
 }

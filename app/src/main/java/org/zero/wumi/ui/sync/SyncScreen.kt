@@ -148,7 +148,7 @@ fun SyncScreen(vm: SyncViewModel = hiltViewModel()) {
     }
 }
 
-/** 状态卡：未配置 / 上次同步 · N 分钟前 / 失败原因（优先级依次让位给前者）。 */
+/** 状态卡：未配置 / 上次同步 · N 分钟前 / 失败原因（优先级依次让位给前者）；非失败态追加不可读警告行（v0.4 §4）。 */
 @Composable
 private fun StatusCard(status: SyncStatus) {
     Card(Modifier.fillMaxWidth()) {
@@ -183,6 +183,16 @@ private fun StatusCard(status: SyncStatus) {
                             ?: "尚未同步，点击「立即同步」开始",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            // 不可读警告（spec §4）：仅在非失败态追加（失败原因优先，避免双行争抢）
+            if (status.error == null) {
+                status.notice?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
                     )
                 }
             }
