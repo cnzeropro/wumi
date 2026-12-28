@@ -31,7 +31,9 @@ class SyncWorker @AssistedInject constructor(
         // 断开后残留的排期：静默成功不发起（WorkerManager 层取消由 applyPeriodicSync 负责）
         if (settingDao.get(KEY_SYNC_URL).isNullOrBlank()) return Result.success()
         return try {
-            engine.sync()
+            // 走周期专用入口：503 当日冷却中静默跳过（Skipped）——直调 sync() 会绕过冷却门禁，
+            // 服务端限流期间每天仍多撞 4 次（6h 周期）；手动同步不受影响
+            engine.syncForPeriodic()
             Result.success()
         } catch (e: CancellationException) {
             throw e

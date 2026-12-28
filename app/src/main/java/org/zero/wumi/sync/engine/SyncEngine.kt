@@ -176,13 +176,19 @@ class SyncEngine(
     private val nowProvider: NowProvider? = null,
 ) {
 
-    /** 会话结果：成功 / 失败（中文原因，直供 UI） / 离线（网络层失败，静默待补同步）。 */
+    /** 会话结果：成功 / 失败（中文原因，直供 UI） / 离线（网络层失败，静默待补同步）/ 已跳过（周期任务命中冷却门禁）。 */
     sealed class SyncResult {
         data object Success : SyncResult()
 
         data class Failed(val reason: String) : SyncResult()
 
         data object Offline : SyncResult()
+
+        /**
+         * 会话未发起（[syncForPeriodic] 专用）：503 当日冷却中，周期任务静默让路——
+         * 不发请求、不触碰状态流、不计失败。与 [Failed] 区分开，调用方（Worker）不据此报错。
+         */
+        data object Skipped : SyncResult()
     }
 
     /**
@@ -301,11 +307,29 @@ class SyncEngine(
                 }
                 SyncResult.Offline -> _syncState.value = _syncState.value.copy(phase = Phase.OFFLINE)
                 is SyncResult.Failed -> _syncState.value = _syncState.value.copy(phase = Phase.FAILED, reason = result.reason)
+                // doSync 不产生 Skipped（只有 syncForPeriodic 的冷却门禁会）；穷尽分支占位
+                SyncResult.Skipped -> Unit
             }
             return result
         } finally {
             syncing.set(false)
         }
+    }
+
+    /**
+     * 周期任务专用入口：503 当日冷却中直接返回 [SyncResult.Skipped]（不发请求、不触碰
+     * 状态流、不写最近同步时间），其余与 [sync] 完全一致。
+     *
+     * 为什么单独设入口（Task 9 B2）：6h 周期任务原先直调 [sync]，绕过了只作用于自动
+     * 排期路径的冷却门禁（[scheduleSyncIfDirty]）——服务端已连续 503 限流时，周期任务
+     * 每天仍会再撞 4 次限流，既打扰服务器也无产出。手动同步不受影响（用户主动行为，
+     * 保持可重试语义）。
+     */
+    suspend fun syncForPeriodic(): SyncResult {
+        // 冷却门禁（与 scheduleSyncIfDirty 同一道）：连续 ≥3 次 503 且 24h 内 → 静默让路，
+        // 一个请求都不发；手动 sync() 不走此门禁（用户主动行为保持可重试语义）
+        if (busyCooldownActive(busyCount, busySince, clock())) return SyncResult.Skipped
+        return sync()
     }
 
     /**
@@ -858,6 +882,10 @@ class SyncEngine(
             repeat(COMPACT_ATTEMPTS) {
                 val file = backend.get(MANIFEST_PATH) ?: return null
                 val manifest = decodeManifest(pass, file.bytes)
+                // 版本门禁重读后复核（Task 9 B7）：会话入口门禁与压实重读之间有一个极窄窗口，
+                // 他机可能恰在此间以更高版本格式改写仓库——不复核的话，旧版本会把自己读不懂的
+                // 清单解码成降级形态压实写回（与 spec §1.3 双向门禁同一理由）；不等于即放弃压实
+                if (manifest.repoVersion != REPO_VERSION) return null
                 if (manifest.shards.size <= KEEP_SHARDS) return null
                 // 已放弃的文件视为已了结（§4）：不阻塞压实（见 KDoc 前置段）
                 if (!manifest.shards.all { it in consumed || it in abandoned }) return null

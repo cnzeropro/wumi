@@ -8,6 +8,7 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import org.zero.wumi.data.backup.BackupManager
 import org.zero.wumi.data.local.WumiDatabase
+import org.zero.wumi.time.NowProvider
 import java.io.File
 import javax.inject.Singleton
 
@@ -17,6 +18,10 @@ object BackupModule {
 
     @Provides
     @Singleton
-    fun backupManager(@ApplicationContext ctx: Context, db: WumiDatabase, @DeviceId deviceId: String): BackupManager =
-        BackupManager(db, File(ctx.filesDir, "backups"), deviceId)
+    fun backupManager(
+        @ApplicationContext ctx: Context,
+        db: WumiDatabase,
+        @DeviceId deviceId: String,
+        nowProvider: NowProvider,
+    ): BackupManager = BackupManager(db, File(ctx.filesDir, "backups"), deviceId, nowProvider)
 }

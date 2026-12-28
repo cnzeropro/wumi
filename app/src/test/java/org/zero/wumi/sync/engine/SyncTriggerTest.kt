@@ -32,6 +32,9 @@ import org.zero.wumi.di.KEY_LAST_SYNC_AT
 import org.zero.wumi.di.KEY_SYNC_URL
 import org.zero.wumi.sync.backend.FileWithEtag
 import org.zero.wumi.sync.backend.InMemoryWebDav
+import org.zero.wumi.sync.backend.PutResult
+import org.zero.wumi.sync.backend.RemoteFile
+import org.zero.wumi.sync.backend.ServerBusyException
 import org.zero.wumi.sync.backend.SyncBackend
 import org.zero.wumi.sync.crypto.PassStore
 import org.zero.wumi.util.uuid7
@@ -207,5 +210,80 @@ class SyncTriggerTest {
         first.join()
         assertEquals(SyncEngine.Phase.OK, engine.syncState.value.phase)
         assertTrue(db.outboxDao().pending().isEmpty())
+    }
+
+    // ---- ⑤ 引擎侧 503（ServerBusyException 直抛）：可重试失败 → 当日冷却 → 成功复位 ----
+
+    @Test
+    fun server_busy_maps_to_retryable_failure_then_daily_cooldown_then_reset_by_success() = runTest {
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        var busyMode = true
+        val busy = object : SyncBackend {
+            override suspend fun get(path: String): FileWithEtag? = throw ServerBusyException().also { calls.incrementAndGet() }
+            override suspend fun put(path: String, bytes: ByteArray, ifMatch: String?): PutResult = throw ServerBusyException().also { calls.incrementAndGet() }
+            override suspend fun list(path: String): List<RemoteFile> = throw ServerBusyException().also { calls.incrementAndGet() }
+            override suspend fun mkdir(path: String) {
+                calls.incrementAndGet()
+                throw ServerBusyException()
+            }
+        }
+        db.settingDao().put(SettingEntity(KEY_SYNC_URL, "https://dav.example.com/dav/"))
+        val engine = SyncEngine(db, { if (busyMode) busy else backend }, passStore, "dev-a", clock = { 1_234L }, scope = this, settings = db.settingDao())
+        seedPendingTx()
+
+        // 后端直抛 ServerBusyException（非 HTTP 层包装）→ 可自动重试的中文失败，不发 Offline
+        repeat(3) {
+            assertEquals(SyncEngine.SyncResult.Failed("服务端限流，稍后自动重试"), engine.sync())
+        }
+
+        // 连续三次后进入当日冷却（clock 冻结，距首次限流 0ms）：脏数据也不再排期
+        assertNull("冷却中不排期（返回 null）", engine.scheduleSyncIfDirty())
+
+        // 一次成功会话（限流解除）→ 计数清零，自动排期恢复
+        busyMode = false
+        assertEquals(SyncEngine.SyncResult.Success, engine.sync())
+        val scheduled = engine.scheduleSyncIfDirty(debounceMs = 1_000)
+        advanceUntilIdle()
+        scheduled!!.join()
+        assertEquals(SyncEngine.Phase.OK, engine.syncState.value.phase)
+        assertTrue(db.outboxDao().pending().isEmpty())
+    }
+
+    // ---- ⑥ 周期任务走冷却门禁（Task 9 B2）：6h Worker 不得绕过 503 当日冷却 ----
+
+    @Test
+    fun periodic_entry_skips_session_with_zero_backend_calls_while_cooldown_active() = runTest {
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val busy = object : SyncBackend {
+            override suspend fun get(path: String): FileWithEtag? = throw ServerBusyException().also { calls.incrementAndGet() }
+            override suspend fun put(path: String, bytes: ByteArray, ifMatch: String?): PutResult = throw ServerBusyException().also { calls.incrementAndGet() }
+            override suspend fun list(path: String): List<RemoteFile> = throw ServerBusyException().also { calls.incrementAndGet() }
+            override suspend fun mkdir(path: String) {
+                calls.incrementAndGet()
+                throw ServerBusyException()
+            }
+        }
+        db.settingDao().put(SettingEntity(KEY_SYNC_URL, "https://dav.example.com/dav/"))
+        val engine = SyncEngine(db, { busy }, passStore, "dev-a", clock = { 1_234L }, scope = this, settings = db.settingDao())
+        seedPendingTx()
+        repeat(3) { assertEquals(SyncEngine.SyncResult.Failed("服务端限流，稍后自动重试"), engine.sync()) }
+
+        // 冷却中：周期入口直接返回「已跳过」——后端零调用、不触碰状态流（相位仍归属上次失败）
+        val callsBefore = calls.get()
+        assertEquals(SyncEngine.SyncResult.Skipped, engine.syncForPeriodic())
+        assertEquals("冷却中周期入口零后端调用", callsBefore.toLong(), calls.get().toLong())
+        assertEquals(SyncEngine.Phase.FAILED, engine.syncState.value.phase)
+    }
+
+    @Test
+    fun periodic_entry_runs_normal_session_when_not_in_cooldown() = runTest {
+        val engine = configuredEngine(this)
+        seedPendingTx()
+
+        // 非冷却：周期入口与手动 sync 同一会话语义（终态 OK、outbox 清空、云端建仓）
+        assertEquals(SyncEngine.SyncResult.Success, engine.syncForPeriodic())
+        assertEquals(SyncEngine.Phase.OK, engine.syncState.value.phase)
+        assertTrue(db.outboxDao().pending().isEmpty())
+        assertNotNull(backend.get(SyncEngine.MANIFEST_PATH))
     }
 }

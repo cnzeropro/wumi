@@ -24,6 +24,7 @@ import org.zero.wumi.sync.engine.KEY_RECONCILE_PENDING
 import org.zero.wumi.sync.engine.KEY_SEEN_SNAPSHOTS
 import org.zero.wumi.sync.engine.KEY_UNREADABLE_FAILURES
 import org.zero.wumi.time.KEY_CLOCK_OFFSET_MS
+import org.zero.wumi.time.NowProvider
 import java.io.File
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -98,6 +99,8 @@ class BackupManager(
     private val db: WumiDatabase,
     private val dir: File,
     private val deviceId: String,   // 币种兜底种子的归属设备（与 WumiDbCallback 同源）
+    /** 同步基因时间戳源（对时偏移，v0.4）：兜底种子的时间戳经它取值，与 DefaultFx.defs 其它调用点一致。 */
+    private val nowProvider: NowProvider = NowProvider(),
 ) {
     // encodeDefaults：formatVersion 等默认值字段必须显式落盘（与 JsonExporter 口径一致）
     private val json = Json { prettyPrint = true; encodeDefaults = true }
@@ -204,7 +207,9 @@ class BackupManager(
                 db.settingDao().delete(KEY_SEEN_SNAPSHOTS)
             }
             if (db.currencyDao().countAll() == 0L) {
-                db.currencyDao().upsertAll(DefaultFx.defs(System.currentTimeMillis(), deviceId))
+                // 兜底种子时间戳走注入的统一时间源（对时偏移随种子落到同步基因，与
+                // DefaultFx.defs 的其它调用点一致；Task 9 B5 对齐——旧实现取系统钟）
+                db.currencyDao().upsertAll(DefaultFx.defs(nowProvider.now(), deviceId))
             }
         }
     }

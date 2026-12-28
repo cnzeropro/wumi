@@ -30,6 +30,7 @@ import org.zero.wumi.sync.engine.KEY_RECONCILE_PENDING
 import org.zero.wumi.sync.engine.KEY_SEEN_SNAPSHOTS
 import org.zero.wumi.sync.engine.KEY_UNREADABLE_FAILURES
 import org.zero.wumi.time.KEY_CLOCK_OFFSET_MS
+import org.zero.wumi.time.NowProvider
 import org.zero.wumi.util.uuid7
 import java.io.File
 
@@ -166,6 +167,34 @@ class BackupManagerTest {
         val f = File(dir, "wumi-backup-legacy-v1.json").apply { writeText(legacy) }
         mgr.restoreFrom(f)
         assertEquals(21, db.currencyDao().observeAll().first().size)   // DefaultFx 全量种子
+    }
+
+    @Test
+    fun restore_seeds_fallback_currencies_with_now_provider_clock() = runTest {
+        // Task 9 B5：兜底种子的时间戳改走 NowProvider（与 DefaultFx.defs 其它调用点一致）——
+        // 注入 +1h 偏移后，种子 rateUpdatedAt 必须落在拨后的钟上；旧实现取系统钟会早 1h
+        val clock = NowProvider()
+        clock.setOffset(3_600_000, 0)
+        val clockMgr = BackupManager(db, dir, dev, nowProvider = clock)
+        val legacy = """
+            {
+              "formatVersion": 1,
+              "exportedAt": "2026-01-01T00:00:00",
+              "accounts": [],
+              "categories": [],
+              "transactions": [],
+              "settings": []
+            }
+        """.trimIndent()
+        val f = File(dir, "wumi-backup-legacy-v1-clock.json").apply { writeText(legacy) }
+        val wallBefore = System.currentTimeMillis()
+
+        clockMgr.restoreFrom(f)
+
+        val rows = db.currencyDao().allForBackup()
+        assertEquals(21, rows.size)
+        val seededAt = rows.map { it.rateUpdatedAt }.toSet().single()
+        assertTrue("种子时间戳应走 NowProvider（≈系统钟+1h），实际 $seededAt", seededAt >= wallBefore + 3_500_000)
     }
 
     @Test

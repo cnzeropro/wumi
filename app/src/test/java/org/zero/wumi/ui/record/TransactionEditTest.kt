@@ -34,7 +34,11 @@ import org.zero.wumi.data.local.entity.TxType
 import org.zero.wumi.data.repo.AccountRepository
 import org.zero.wumi.data.repo.CategoryRepository
 import org.zero.wumi.data.repo.TransactionRepository
+import org.zero.wumi.time.NowProvider
 import org.zero.wumi.util.uuid7
+
+/** 测试侧拨钟辅助：在现偏移上前进 [ms] 毫秒（NowProvider 无直改偏移的 API，经 setOffset 组合）。 */
+private suspend fun NowProvider.advanceMs(ms: Long) = setOffset(offset() + ms, 0)
 
 /** 交易编辑（Task 10）：update 保持 id/createdAt 只 bump updatedAt（LWW 语义）+ outbox 入队 + 软删后不可再取 + canSave 门禁。 */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -47,12 +51,15 @@ class TransactionEditTest {
     private lateinit var vm: TransactionEditViewModel
     private val dev = "dev-test"
 
+    /** 可控时间源：业务时间戳全部经它取值，测试可在两次操作之间把钟拨快（消同毫秒 flaky）。 */
+    private val clock = NowProvider()
+
     @Before
     fun setup() {
         Dispatchers.setMain(dispatcher)
         val ctx = ApplicationProvider.getApplicationContext<Context>()
         db = Room.inMemoryDatabaseBuilder(ctx, WumiDatabase::class.java).allowMainThreadQueries().build()
-        repo = TransactionRepository(db, db.transactionDao(), db.outboxDao(), dev)
+        repo = TransactionRepository(db, db.transactionDao(), db.outboxDao(), dev, nowProvider = clock)
         vm = TransactionEditViewModel(repo, AccountRepository(db, dev), CategoryRepository(db, dev))
     }
 
@@ -67,6 +74,9 @@ class TransactionEditTest {
         val a = AccountEntity(uuid7(), "现金", "💵", "CNY", 0, AccountType.CASH, createdAt = 1, updatedAt = 1, deviceId = dev).also { db.accountDao().upsert(it) }
         val id = repo.addExpense(2500, "CNY", a.id, null, 1_700_000_000_000, "午饭")
         val before = db.transactionDao().getById(id)!!
+        // 把可控钟向前拨 5ms 再更新：新建与更新落在同一毫秒时 `>` 断言会偶发失败
+        // （本机探针实测 300 次循环出现 4 次），拨钟保证 update 严格更晚、断言保持严格 `>`
+        clock.advanceMs(5)
         repo.update(id, TxType.EXPENSE, 3500, "CNY", 3500, a.id, null, null, before.date, "晚饭加鸡腿")
         val after = db.transactionDao().getById(id)!!
         assertEquals(id, after.id)                    // id 不变

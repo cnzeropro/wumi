@@ -866,6 +866,46 @@ class SyncEngineTest {
         }
     }
 
+    @Test
+    fun compaction_rechecks_repo_version_after_manifest_reread() = runTest {
+        // Task 9 B7：会话入口门禁与压实重读之间有一个极窄窗口——他机恰在此间以更高版本格式
+        // 改写仓库。压实重读后必须再过一次 repoVersion != REPO_VERSION 门禁，否则旧版本会把
+        // 自己读不懂的 v3 清单解码成 v2 形态、压实写回（降级覆盖）
+        val engineA = SyncEngine(db, { backend }, passStore, "dev-a", clock = { 1_000L }, settings = db.settingDao())
+        seedTx(100)
+        assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
+        growShardCount(extra = 10) // 清单 11 片 > KEEP_SHARDS=10
+
+        // 压实重读（目标会话第 2 次 manifest GET）返回 repoVersion=3 的字节（etag 保持真实值，
+        // 使「无门禁时的 CAS 写回必然落地」——否则测不出降级覆盖）
+        var manifestGets = 0
+        val v3OnReread = object : SyncBackend by backend {
+            override suspend fun get(path: String): FileWithEtag? {
+                val real = backend.get(path)
+                if (path == MANIFEST_PATH) {
+                    manifestGets++
+                    if (manifestGets == 2 && real != null) {
+                        val v3 = decodeManifest().copy(repoVersion = 3)
+                        return FileWithEtag(encryptForCloud(SyncJson.encodeToString(v3)), real.etag)
+                    }
+                }
+                return real
+            }
+        }
+        val snapsBefore = backend.list(SNAPSHOTS_DIR).size
+
+        seedTx(200, now = 2L) // 本会话有增量（登记第 12 片，finalize 后进入压实周期）
+        assertEquals(
+            SyncEngine.SyncResult.Success,
+            SyncEngine(db, { v3OnReread }, passStore, "dev-a", settings = db.settingDao()).sync(),
+        )
+
+        assertEquals("压实重读确实发生", 2, manifestGets)
+        // 门禁生效：清单只多出本会话登记的第 12 片（未被压实的 v2 降级形态覆盖），无压实快照
+        assertEquals("清单仍 12 片在列（未压实）", 12, decodeManifest().shards.size)
+        assertEquals("无新快照上传", snapsBefore, backend.list(SNAPSHOTS_DIR).size)
+    }
+
     // ---- ⑥ 格式门禁 ----
 
     @Test

@@ -208,6 +208,8 @@ class SyncViewModel @Inject constructor(
                     _status.value = _status.value.copy(error = r.reason)
                     _message.send("同步失败：${r.reason}")
                 }
+                // 手动入口不会产生 Skipped（仅周期任务冷却门禁使用）；穷尽分支占位
+                SyncEngine.SyncResult.Skipped -> Unit
             }
         } finally {
             _busy.value = false

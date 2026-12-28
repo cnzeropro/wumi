@@ -7,7 +7,7 @@ import androidx.room.PrimaryKey
 @Entity(tableName = "outbox")
 data class OutboxEntity(
     @PrimaryKey(autoGenerate = true) val seq: Long = 0,
-    val entityType: String,   // "account" | "category" | "transaction"
+    val entityType: String,   // "account" | "category" | "transaction" | "currency"
     val recordId: String,
     val queuedAt: Long,
 )
