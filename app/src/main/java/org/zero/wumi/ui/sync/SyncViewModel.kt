@@ -11,6 +11,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import org.zero.wumi.data.local.dao.SettingDao
@@ -43,7 +45,8 @@ data class SyncFormState(
 
 /**
  * 状态卡数据：未配置 / 上次同步时间 / 最近一次同步失败原因（成功即清空）/ 不可读警告
- * （spec §4：云端存在已放弃的不可读文件，随引擎状态流回显，非失败态下追加显示）。
+ * （spec §4：云端存在已放弃的不可读文件；由 init 订阅引擎状态流的 notice 变化**实时**
+ * 回显——自动同步之后同样新鲜——非失败态下追加显示）。
  */
 data class SyncStatus(
     val configured: Boolean = false,
@@ -92,6 +95,15 @@ class SyncViewModel @Inject constructor(
     private var userActed = false
 
     init {
+        // 不可读警告随引擎状态流**实时**回显（spec §4）：自动同步（防抖 / 6h 周期任务）之后
+        // 设置页的警告同样要跟上——角标走引擎状态流本就实时，这里订阅 notice 变化同步进
+        // 状态卡，作为唯一写者（init 慢读与手动同步不再手工回显，避免双写漂移）
+        viewModelScope.launch {
+            engine.syncState
+                .map { it.notice }
+                .distinctUntilChanged()
+                .collect { notice -> _status.value = _status.value.copy(notice = notice) }
+        }
         viewModelScope.launch {
             val f = SyncFormState(
                 url = settingDao.get(KEY_SYNC_URL).orEmpty(),
@@ -101,11 +113,10 @@ class SyncViewModel @Inject constructor(
             )
             if (!userActed) {
                 _form.value = f
-                _status.value = SyncStatus(
+                // notice 不在此回显（上面的订阅是唯一写者）；copy 保留订阅可能已写入的值
+                _status.value = _status.value.copy(
                     configured = f.url.isNotEmpty(),
                     lastSyncAt = settingDao.get(KEY_LAST_SYNC_AT)?.toLongOrNull(),
-                    // 不可读警告随引擎状态流回显（引擎 init 保守置位 / 上次成功会话结算）
-                    notice = engine.syncState.value.notice,
                 )
             }
         }
@@ -122,7 +133,8 @@ class SyncViewModel @Inject constructor(
      * 服务器地址或账号变了，说明换了一个仓库：上一个仓库的「上次同步」时间不再有意义，清掉以免状态卡误导；
      * 消费进度两键（consumedShards/seenSnapshots）与不可读文件两键（unreadableFailures/
      * abandonedFiles，spec §4）同样清除——上一个仓库的进度与文件可读性记录对新仓库没有意义
-     * （坏文件重连后至多重新计 3 次即重新放弃）。对账义务键与 pushSeq **保留**：前者是对云端
+     * （坏文件重连后至多重新计 3 次即重新放弃），引擎状态流与状态卡的 notice 一并复位（上一
+     * 仓库的警告残留到首次成功同步之前会误导）。对账义务键与 pushSeq **保留**：前者是对云端
      * 仓库的义务，与换库无关，履行完毕自行解除；后者是设备级单调计数（A0 加固），清掉后重连
      * 从头计数，片名唯一性就只剩随机后缀在兜底。
      */
@@ -145,7 +157,11 @@ class SyncViewModel @Inject constructor(
                 settingDao.delete(KEY_SEEN_SNAPSHOTS)
                 settingDao.delete(KEY_UNREADABLE_FAILURES)
                 settingDao.delete(KEY_ABANDONED_FILES)
-                _status.value = _status.value.copy(lastSyncAt = null, error = null)
+                // 引擎状态流一并复位：上一仓库会话留下的 notice（角标 / 状态卡的「云端存在
+                // 无法读取的同步数据」）随两键清除已失去事实依据，不复位会残留到新仓库首次
+                // 成功同步之前（断开路径的 resetState 同理）
+                engine.resetState()
+                _status.value = _status.value.copy(lastSyncAt = null, error = null, notice = null)
             }
             settingDao.put(SettingEntity(KEY_SYNC_URL, newUrl))
             settingDao.put(SettingEntity(KEY_SYNC_USER, newUser))
@@ -178,9 +194,10 @@ class SyncViewModel @Inject constructor(
         try {
             when (val r = engine.sync()) {
                 is SyncEngine.SyncResult.Success -> {
-                    // 引擎在 sync() 成功时已写 settings 并把时刻放进 syncState——此处只回显，不再双写
+                    // 引擎在 sync() 成功时已写 settings 并把时刻放进 syncState——此处只回显，不再双写；
+                    // notice 由 init 的订阅跟随（唯一写者），此处只取现值决定 Snackbar 文案
                     val notice = engine.syncState.value.notice
-                    _status.value = _status.value.copy(lastSyncAt = engine.syncState.value.lastOkAt, error = null, notice = notice)
+                    _status.value = _status.value.copy(lastSyncAt = engine.syncState.value.lastOkAt, error = null)
                     _message.send(if (notice != null) "同步完成，但云端存在无法读取的同步数据" else "同步完成")
                 }
                 is SyncEngine.SyncResult.Offline -> {

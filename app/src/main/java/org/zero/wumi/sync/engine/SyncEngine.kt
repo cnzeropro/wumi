@@ -844,7 +844,6 @@ class SyncEngine(
      *
      * @return 压实成功后的新清单（shards=[]、latestSnapshots=[新快照]）；未压实或失败返回
      *   null——调用方以它结算不可读警告（压实会把放弃文件移出清单，警告应随之下，spec §4）
-     * 不在清单里即不会被拉取，属云端垃圾，清理留待 v1.0 的 delete 原语。
      */
     private suspend fun compactIfNeeded(
         backend: SyncBackend,
@@ -942,11 +941,10 @@ class SyncEngine(
 
     private suspend fun persistUnreadableFailures(value: Map<String, Int>) {
         if (settings != null) {
-            // 空表删键（缺失即空表），与进度键「无记录 = 空集」的口径一致；
-            // 依键排序落盘保证字节稳定，但必须转普通 Map——SortedMap 实现类（TreeMap）
-            // 无对应 serializer，直接编码会抛 SerializationException
-            if (value.isEmpty()) settings.delete(KEY_UNREADABLE_FAILURES)
-            else settings.put(
+            // 空表落 "{}" 不删键，与其它进度键的写侧口径一致（读侧「缺失 ≡ 空」不变，简化
+            // 心智模型）；依键排序落盘保证字节稳定，但必须转普通 Map——SortedMap 实现类
+            // （TreeMap）无对应 serializer，直接编码会抛 SerializationException
+            settings.put(
                 SettingEntity(KEY_UNREADABLE_FAILURES, SyncJson.encodeToString(value.entries.sortedBy { it.key }.associate { it.toPair() })),
             )
         } else {
@@ -961,8 +959,8 @@ class SyncEngine(
 
     private suspend fun persistAbandonedFiles(value: Set<String>) {
         if (settings != null) {
-            if (value.isEmpty()) settings.delete(KEY_ABANDONED_FILES)
-            else settings.put(SettingEntity(KEY_ABANDONED_FILES, SyncJson.encodeToString(value.sorted())))
+            // 空集落 "[]" 不删键，与其它进度键的写侧口径一致（读侧「缺失 ≡ 空」不变）
+            settings.put(SettingEntity(KEY_ABANDONED_FILES, SyncJson.encodeToString(value.sorted())))
         } else {
             memAbandonedFiles = value
         }

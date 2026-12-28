@@ -279,6 +279,48 @@ class SyncViewModelTest {
     }
 
     @Test
+    fun saveAndTest_repo_change_clears_stale_notice() = runTest(dispatcher) {
+        advanceUntilIdle()
+        // 云端放一份含已放弃坏分片的清单，用 settings 装配的引擎真实置位警告（上一仓库的残留）：
+        // 会话结算后 abandoned 里的文件仍在清单里 → notice 持续置位
+        val pass = "repo-change-口令".toCharArray()
+        passStore.pass = pass
+        val abandoned = "ops/0001-cafe0000-0123456789abcdef.json.enc"
+        val manifestJson = SyncJson.encodeToString(
+            Manifest(
+                shards = listOf(abandoned),
+                devices = mapOf("dev-test" to 1L),
+                passCheck = java.util.Base64.getEncoder()
+                    .encodeToString(CryptoEngine.passCheckValue(pass, "wumi-manifest-passcheck-v1".toByteArray())),
+            ),
+        )
+        backend.put(MANIFEST_PATH, CryptoEngine.encrypt(manifestJson.toByteArray(Charsets.UTF_8), pass), null)
+        db.settingDao().put(SettingEntity(KEY_SYNC_URL, "https://dav.example.com/dav/"))
+        db.settingDao().put(SettingEntity(KEY_SYNC_USER, "u@b.com"))
+        db.settingDao().put(SettingEntity(KEY_SYNC_DAV_PASS, "app-pass"))
+        db.settingDao().put(SettingEntity(KEY_ABANDONED_FILES, """["$abandoned"]"""))
+        val settingsEngine = SyncEngine(db, { backend }, passStore, "dev-test", clock = { 1_234L }, settings = db.settingDao())
+        val vm2 = SyncViewModel(settingDao = db.settingDao(), passStore = passStore, engine = settingsEngine, context = ApplicationProvider.getApplicationContext())
+        vm2.status.first { it.configured } // 等 init 慢读回填（表单已有完整配置）
+        vm2.syncNow().join()
+        assertEquals(SyncEngine.NOTICE_UNREADABLE, settingsEngine.syncState.value.notice)
+        vm2.status.first { it.notice != null } // 订阅投递后状态卡跟随（不再有 syncNow 手工回显）
+        assertEquals(SyncEngine.NOTICE_UNREADABLE, vm2.status.value.notice)
+
+        // 同仓库重复保存：警告描述的是当前仓库的实况，不得清除
+        vm2.saveAndTest().join()
+        assertEquals("同仓库重复保存不清除（引擎状态流）", SyncEngine.NOTICE_UNREADABLE, settingsEngine.syncState.value.notice)
+        assertEquals("同仓库重复保存不清除（状态卡）", SyncEngine.NOTICE_UNREADABLE, vm2.status.value.notice)
+
+        // 换仓库：不可读两键已清 + 引擎状态复位 → 状态流与状态卡的警告均清空（否则到首次
+        // 成功同步之前，角标 / 状态卡残留上一仓库的「云端存在无法读取的同步数据」）
+        vm2.update { it.copy(url = "https://other.example.com/dav/") }
+        vm2.saveAndTest().join()
+        assertNull("引擎状态流复位", settingsEngine.syncState.value.notice)
+        assertNull("SyncStatus.notice 清空", vm2.status.value.notice)
+    }
+
+    @Test
     fun syncNow_success_reflects_engine_last_ok_at() = runTest(dispatcher) {
         advanceUntilIdle()
         vm.fillForm()
@@ -292,6 +334,42 @@ class SyncViewModelTest {
         assertNotNull("同步成功后引擎应有 lastOkAt", lastOk)
         assertEquals(lastOk, vm.status.value.lastSyncAt)
         assertNull(vm.status.value.error)
+    }
+
+    @Test
+    fun status_notice_follows_engine_state_flow_both_directions() = runTest(dispatcher) {
+        advanceUntilIdle()
+        // 自动同步（防抖 / 6h 周期任务）不经 syncNow 的手工回显——SyncStatus.notice 只能靠
+        // 订阅引擎状态流跟随。置位：会话结算发现已放弃文件仍在清单；清除：文件离开清单
+        val pass = "notice-flow-口令".toCharArray()
+        passStore.pass = pass
+        val abandoned = "ops/0001-flow0000-0123456789abcdef.json.enc"
+        fun manifestJson(shards: List<String>) = SyncJson.encodeToString(
+            Manifest(
+                shards = shards,
+                devices = mapOf("dev-test" to 1L),
+                passCheck = java.util.Base64.getEncoder()
+                    .encodeToString(CryptoEngine.passCheckValue(pass, "wumi-manifest-passcheck-v1".toByteArray())),
+            ),
+        )
+        backend.put(MANIFEST_PATH, CryptoEngine.encrypt(manifestJson(listOf(abandoned)).toByteArray(Charsets.UTF_8), pass), null)
+        db.settingDao().put(SettingEntity(KEY_SYNC_URL, "https://dav.example.com/dav/"))
+        db.settingDao().put(SettingEntity(KEY_ABANDONED_FILES, """["$abandoned"]"""))
+        val settingsEngine = SyncEngine(db, { backend }, passStore, "dev-test", clock = { 1_234L }, settings = db.settingDao())
+        val vm2 = SyncViewModel(settingDao = db.settingDao(), passStore = passStore, engine = settingsEngine, context = ApplicationProvider.getApplicationContext())
+        vm2.status.first { it.configured } // 等 init 回填完成
+        assertNull("初始无警告", vm2.status.value.notice)
+
+        // 置位方向：直接驱动引擎会话（自动同步等价物），VM 未经任何手动入口
+        assertEquals(SyncEngine.SyncResult.Success, settingsEngine.sync())
+        advanceUntilIdle()
+        assertEquals("引擎置位 → SyncStatus 跟随", SyncEngine.NOTICE_UNREADABLE, vm2.status.value.notice)
+
+        // 清除方向：清单不再含该文件 → 会话结算清空 notice → SyncStatus 跟随清空
+        backend.put(MANIFEST_PATH, CryptoEngine.encrypt(manifestJson(emptyList()).toByteArray(Charsets.UTF_8), pass), null)
+        assertEquals(SyncEngine.SyncResult.Success, settingsEngine.sync())
+        advanceUntilIdle()
+        assertNull("引擎清空 → SyncStatus 跟随清空", vm2.status.value.notice)
     }
 
     @Test
@@ -321,6 +399,8 @@ class SyncViewModelTest {
 
         vm2.syncNow().join()
         assertEquals("同步完成，但云端存在无法读取的同步数据", vm2.message.first())
+        // notice 经 init 的订阅跟随引擎状态流（唯一写者），在流上等待投递
+        vm2.status.first { it.notice != null }
         assertEquals("SyncStatus.notice 跟随引擎状态", SyncEngine.NOTICE_UNREADABLE, vm2.status.value.notice)
         assertNull(vm2.status.value.error)
 
