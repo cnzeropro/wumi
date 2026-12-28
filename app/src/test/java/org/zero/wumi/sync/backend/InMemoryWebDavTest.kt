@@ -88,6 +88,23 @@ class InMemoryWebDavTest {
     }
 
     @Test
+    fun put_create_only_overwrites_when_simulating_non_compliant_server() = runTest {
+        // 坚果云实测行为（v0.4 根因）：对已存在文件的 If-None-Match: * 返回 204 照常覆盖——
+        // 「仅创建」语义不存在。开关开启须如实模拟：返回 Ok 且内容被覆盖
+        val dav = InMemoryWebDav()
+        dav.put("/wumi/manifest.json.enc", byteArrayOf(1), null) // 设备 A 先落盘（v1）
+        dav.createOverwritesExisting = true
+
+        assertEquals(
+            PutResult.Ok("v2"),
+            dav.put("/wumi/manifest.json.enc", byteArrayOf(9), SyncBackend.IF_NONE_MATCH_CREATE),
+        )
+        val fetched = dav.get("/wumi/manifest.json.enc")
+        assertNotNull(fetched)
+        assertArrayEquals(byteArrayOf(9), fetched!!.bytes) // A 的内容被 B 覆盖
+    }
+
+    @Test
     fun list_returns_direct_children_only() = runTest {
         val dav = InMemoryWebDav()
         dav.mkdir("/wumi")

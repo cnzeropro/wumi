@@ -1,0 +1,29 @@
+package org.zero.wumi.sync.engine
+
+/**
+ * 同步本机进度态的 settings 键（v0.4 manifest v2）。独立于 [SyncEngine] 放顶层常量，
+ * 供设置页与 [org.zero.wumi.data.backup.BackupManager] 引用而不依赖引擎重类。
+ *
+ * 四键均为设备本地态：不入备份/导出（BackupManager 的本机态键过滤），断开同步时由设置页
+ * 一并清除。引擎未装配 settings（旧测试直构造）时不持久化，行为退化为每次全量重拉。
+ */
+
+/** 本机已完整消费的分片路径集合（JSON 数组 `List<String>`，仓内相对路径）。 */
+const val KEY_CONSUMED_SHARDS = "consumedShards"
+
+/** 本机已应用过的快照路径集合（JSON 数组 `List<String>`，仓内相对路径）。 */
+const val KEY_SEEN_SNAPSHOTS = "seenSnapshots"
+
+/**
+ * 本机分片命名计数（十进制整数字符串，单调递增）：每次打包分片 +1 后写回。
+ * 恢复旧备份会让计数回退，片名的随机后缀兜底唯一性（见 [SyncEngine]）。
+ */
+const val KEY_PUSH_SEQ = "pushSeq"
+
+/**
+ * 对账义务标志（"true"/"false"）：记录本机对云端清单做过一次无法区分「真创建」与「覆盖」的
+ * 写入（首初始化的 create-only 盲写，覆盖型服务器上两者不可分辨）。必须等目录对账完成——
+ * 清单外文件全部重新登记或确认无法登记——才能清除；会话失败（冲突超限等）时保持 true，
+ * 下次会话继续对账。
+ */
+const val KEY_RECONCILE_PENDING = "reconcilePending"

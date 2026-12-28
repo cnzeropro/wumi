@@ -8,6 +8,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -22,6 +23,11 @@ import org.zero.wumi.data.local.entity.SettingEntity
 import org.zero.wumi.di.KEY_LAST_SYNC_AT
 import org.zero.wumi.di.KEY_SYNC_DAV_PASS
 import org.zero.wumi.sync.crypto.AndroidPassStore
+import org.zero.wumi.sync.engine.KEY_CONSUMED_SHARDS
+import org.zero.wumi.sync.engine.KEY_PUSH_SEQ
+import org.zero.wumi.sync.engine.KEY_RECONCILE_PENDING
+import org.zero.wumi.sync.engine.KEY_SEEN_SNAPSHOTS
+import org.zero.wumi.time.KEY_CLOCK_OFFSET_MS
 import org.zero.wumi.util.uuid7
 import java.io.File
 
@@ -169,6 +175,10 @@ class BackupManagerTest {
         db.settingDao().put(SettingEntity(AndroidPassStore.KEY_PASS_SALT, "salt-b64"))
         db.settingDao().put(SettingEntity(AndroidPassStore.KEY_PASS_CHECK, "check-b64"))
         db.settingDao().put(SettingEntity("clockOffsetMs", "987654321"))   // 本机钟差（v0.4 对时），同属本机态
+        db.settingDao().put(SettingEntity(KEY_CONSUMED_SHARDS, """["ops/0001-a-1234.json.enc"]"""))   // v0.4 进度态
+        db.settingDao().put(SettingEntity(KEY_SEEN_SNAPSHOTS, """["snapshots/snap-1-a-1234.json.enc"]"""))
+        db.settingDao().put(SettingEntity(KEY_PUSH_SEQ, "7"))
+        db.settingDao().put(SettingEntity(KEY_RECONCILE_PENDING, "true"))
         db.settingDao().put(SettingEntity(KEY_LAST_SYNC_AT, "1700000000000"))   // 业务键（对照组）
 
         val text = mgr.backupNow().readText()
@@ -179,6 +189,10 @@ class BackupManagerTest {
         assertFalse(text.contains("\"passStoreSalt\""))
         assertFalse(text.contains("\"passCheck\""))
         assertFalse(text.contains("\"clockOffsetMs\""))
+        assertFalse(text.contains("\"consumedShards\""))
+        assertFalse(text.contains("\"seenSnapshots\""))
+        assertFalse(text.contains("\"pushSeq\""))
+        assertFalse(text.contains("\"reconcilePending\""))
         assertFalse(text.contains("dev-local-id"))
         assertFalse(text.contains("dav-app-pass"))
         assertFalse(text.contains("enc-blob"))
@@ -186,6 +200,28 @@ class BackupManagerTest {
         assertFalse(text.contains("check-b64"))
         assertFalse(text.contains("987654321"))
         assertTrue(text.contains("\"$KEY_LAST_SYNC_AT\""))   // 对照组：非本机态键照常导出
+    }
+
+    @Test
+    fun restore_resets_sync_consumption_progress_but_keeps_other_local_keys() = runTest {
+        // v0.4：consumedShards/seenSnapshots 是「本机数据相对同步线的进度」，恢复 = 数据回滚 →
+        // 进度必须归零（假进度会让他人变更永不再拉、还会带病通过压实前置）；其余本机态键保留
+        db.settingDao().put(SettingEntity("deviceId", "dev-local-id"))
+        db.settingDao().put(SettingEntity(KEY_CONSUMED_SHARDS, """["ops/0001-a-1234.json.enc"]"""))
+        db.settingDao().put(SettingEntity(KEY_SEEN_SNAPSHOTS, """["snapshots/snap-1-a-1234.json.enc"]"""))
+        db.settingDao().put(SettingEntity(KEY_PUSH_SEQ, "7"))
+        db.settingDao().put(SettingEntity(KEY_RECONCILE_PENDING, "true"))
+        db.settingDao().put(SettingEntity(KEY_CLOCK_OFFSET_MS, "987654321"))
+
+        val f = mgr.backupNow()
+        mgr.restoreFrom(f)
+
+        assertNull(db.settingDao().get(KEY_CONSUMED_SHARDS))   // 进度归零（缺失即空集）
+        assertNull(db.settingDao().get(KEY_SEEN_SNAPSHOTS))
+        assertEquals("dev-local-id", db.settingDao().get("deviceId"))   // 身份/计数/义务/钟差保留
+        assertEquals("7", db.settingDao().get(KEY_PUSH_SEQ))
+        assertEquals("true", db.settingDao().get(KEY_RECONCILE_PENDING))
+        assertEquals("987654321", db.settingDao().get(KEY_CLOCK_OFFSET_MS))
     }
 
     @Test

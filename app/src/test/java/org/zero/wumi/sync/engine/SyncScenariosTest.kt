@@ -6,6 +6,7 @@ import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -30,7 +31,8 @@ import org.zero.wumi.sync.backend.SyncBackend
 import org.zero.wumi.sync.crypto.CryptoEngine
 import org.zero.wumi.sync.crypto.PassStore
 import org.zero.wumi.sync.engine.SyncEngine.Companion.MANIFEST_PATH
-import org.zero.wumi.sync.engine.SyncEngine.Companion.opsPath
+import org.zero.wumi.sync.engine.SyncEngine.Companion.OPS_DIR
+import org.zero.wumi.sync.engine.SyncEngine.Companion.ROOT
 import org.zero.wumi.util.uuid7
 
 /**
@@ -175,7 +177,7 @@ class SyncScenariosTest {
         }
     }
 
-    // ---- s3 冲突 LWW：同实体各改一版，新者胜且两台一致；B 末轮注入 If-Match 412 重放 ----
+    // ---- s3 冲突 LWW：同实体各改一版，新者胜且两台一致；B 推送轮注入 If-Match 412 重放 ----
 
     @Test
     fun s3_conflict_lww_resolves_and_412_replays() = runTest {
@@ -190,16 +192,10 @@ class SyncScenariosTest {
             val t1 = t0 + 60_000L
             dbB.transactionDao().insert(seeded.copy(amountMinor = 9_999, updatedAt = t1, deviceId = "dev-b"))
             dbB.outboxDao().enqueue(OutboxEntity(entityType = "transaction", recordId = seeded.id, queuedAt = t1))
-            assertEquals(SyncEngine.SyncResult.Success, engine(dbB, "dev-b").sync()) // B 推旧版
 
-            // A 后改（新版，updatedAt=t2 超出 30s 模糊区 → 时间决胜确定性）
-            val t2 = t1 + 60_000L
-            db.transactionDao().insert(seeded.copy(amountMinor = 7_777, updatedAt = t2, deviceId = "dev-a"))
-            db.outboxDao().enqueue(OutboxEntity(entityType = "transaction", recordId = seeded.id, queuedAt = t2))
-            assertEquals(SyncEngine.SyncResult.Success, engine().sync()) // A 本地新者守住 + 推新版
-
-            // B 末轮同步注入 manifest If-Match 冲突：B 读到 manifest 后 A 抢先无条件覆写
-            //（内容不变、仅 ETag 前进）→ B 的 PUT 撞 412 → 回①重拉重放 → 第 2 轮成功（spec §3.2⑤ ≤3 轮防活锁）
+            // B 推旧版这一轮注入 manifest If-Match 冲突：B 读到 manifest 后 A 抢先无条件覆写
+            //（内容不变、仅 ETag 前进）→ B 的登记 PUT 撞 412 → 回①重拉重放 → 第 2 轮成功
+            //（spec §3.2⑤ ≤3 轮防活锁；v2 语义下纯拉取会话读即确认不写清单，412 必须注入在有推送的会话）
             var bumped = false
             var manifestPuts = 0
             val racing = object : SyncBackend by backend {
@@ -220,6 +216,13 @@ class SyncScenariosTest {
             assertEquals(SyncEngine.SyncResult.Success, SyncEngine(dbB, { racing }, passStore, "dev-b").sync())
             assertEquals("412 一次重放后成功", 2, manifestPuts)
 
+            // A 后改（新版，updatedAt=t2 超出 30s 模糊区 → 时间决胜确定性）
+            val t2 = t1 + 60_000L
+            db.transactionDao().insert(seeded.copy(amountMinor = 7_777, updatedAt = t2, deviceId = "dev-a"))
+            db.outboxDao().enqueue(OutboxEntity(entityType = "transaction", recordId = seeded.id, queuedAt = t2))
+            assertEquals(SyncEngine.SyncResult.Success, engine().sync()) // A 本地新者守住 + 推新版
+            assertEquals(SyncEngine.SyncResult.Success, engine(dbB, "dev-b").sync()) // B 拉到 A 的新版
+
             // 终态 = A 版（LWW），两台一致
             val expected = seeded.copy(amountMinor = 7_777, updatedAt = t2, deviceId = "dev-a")
             assertEquals(expected, db.transactionDao().getById(seeded.id))
@@ -229,40 +232,50 @@ class SyncScenariosTest {
         }
     }
 
-    // ---- s4 损坏分片：云端单片字节翻转，B 同步不崩溃，其余分片数据到齐 ----
+    // ---- s4 损坏分片：云端单片字节翻转，B 同步不崩溃，其余分片数据到齐，损坏片不记账待重试 ----
 
     @Test
     fun s4_corrupt_slice_skipped_not_crash() = runTest {
         val tx1 = seedTx(1_100, "dev-a", now = 1_000L)
         assertEquals(SyncEngine.SyncResult.Success, engine().sync()) // shard1 = 账户 + tx1
         val tx2 = seedTx(2_200, "dev-a", now = 2_000L)
-        // A 第二次同步时注入损坏：仅翻转 ops/0002 密文尾字节（恰在 GCM tag 内，必检出），其余上传完好
+        // A 第二次同步时注入损坏：翻转本次会话上传分片的密文尾字节（恰在 GCM tag 内，必检出）
+        var corruptedPath: String? = null
+        var opsPuts = 0
         val corrupting = object : SyncBackend by backend {
             override suspend fun put(path: String, bytes: ByteArray, ifMatch: String?): PutResult {
-                if (path == opsPath(2)) {
+                val toStore = if (path.startsWith("$OPS_DIR/") && ++opsPuts == 1) {
+                    corruptedPath = path
                     val broken = bytes.copyOf()
                     broken[broken.size - 1] = (broken[broken.size - 1].toInt() xor 0x01).toByte()
-                    return backend.put(path, broken, ifMatch)
+                    broken
+                } else {
+                    bytes
                 }
-                return backend.put(path, bytes, ifMatch)
+                return backend.put(path, toStore, ifMatch)
             }
         }
         assertEquals(SyncEngine.SyncResult.Success, SyncEngine(db, { corrupting }, passStore, "dev-a").sync())
 
-        // 前置证明：云端 shard2 确已不可解密（GCM 校验失败统一抛 WrongPassException）
+        // 前置证明：该分片确已不可解密（GCM 校验失败统一抛 WrongPassException）
+        val corrupt = corruptedPath!!
         assertTrue(
-            "shard2 must be undecodable",
-            runCatching { CryptoEngine.decrypt(backend.get(opsPath(2))!!.bytes, pass) }.isFailure,
+            "corrupted shard must be undecodable",
+            runCatching { CryptoEngine.decrypt(backend.get(corrupt)!!.bytes, pass) }.isFailure,
         )
 
         val dbB = newDb()
         try {
-            assertEquals(SyncEngine.SyncResult.Success, engine(dbB, "dev-b").sync()) // 损坏片跳过，不崩溃
+            assertEquals(SyncEngine.SyncResult.Success, SyncEngine(dbB, { backend }, passStore, "dev-b", settings = dbB.settingDao()).sync())
 
             assertNotNull("其余分片数据必须到齐", dbB.transactionDao().getById(tx1.id))
             assertNull("损坏片内容缺席", dbB.transactionDao().getById(tx2.id))
-            // 已知语义（T8 分片级跳过）：水位仍推进越过损坏片，该片不会被重试——如实记录现状
-            assertEquals(2L, decodeManifest().devices["dev-b"])
+            // v0.4 T6 语义：损坏片不进 consumedShards（下次同步重试，失败计数与放弃属 T8）；
+            // 完好分片正常记账
+            val consumed = SyncJson.decodeFromString<List<String>>(dbB.settingDao().get(KEY_CONSUMED_SHARDS)!!)
+            val shard1 = decodeManifest().shards.first { "$ROOT/$it" != corrupt }
+            assertTrue("完好片已记账", shard1 in consumed)
+            assertFalse("损坏片不记账（待重试）", consumed.any { "$ROOT/$it" == corrupt })
         } finally {
             dbB.close()
         }

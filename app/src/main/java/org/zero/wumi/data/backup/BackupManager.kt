@@ -17,6 +17,10 @@ import org.zero.wumi.data.local.entity.SettingEntity
 import org.zero.wumi.data.local.entity.TransactionEntity
 import org.zero.wumi.di.KEY_SYNC_DAV_PASS
 import org.zero.wumi.sync.crypto.AndroidPassStore
+import org.zero.wumi.sync.engine.KEY_CONSUMED_SHARDS
+import org.zero.wumi.sync.engine.KEY_PUSH_SEQ
+import org.zero.wumi.sync.engine.KEY_RECONCILE_PENDING
+import org.zero.wumi.sync.engine.KEY_SEEN_SNAPSHOTS
 import org.zero.wumi.time.KEY_CLOCK_OFFSET_MS
 import java.io.File
 import java.time.LocalDateTime
@@ -32,7 +36,15 @@ private const val DEVICE_ID_SETTING_KEY = "deviceId"
  * - 同步凭据与口令校验材料（WebDAV 应用密码明文、Keystore 口令密文、PassStore 校验盐与
  *   校验值）：设备私有秘密，随 JSON 导出/滚动备份离开设备即扩大泄露面
  *   （passCheck/passStoreSalt 是加密口令的离线验证材料）；
- * - `clockOffsetMs`：本机钟相对服务器钟的对时偏移（v0.4），随备份走会让本机偏移错套他机时钟。
+ * - `clockOffsetMs`：本机钟相对服务器钟的对时偏移（v0.4），随备份走会让本机偏移错套他机时钟；
+ * - 同步进度态四键（v0.4 manifest v2）：`consumedShards`/`seenSnapshots`/`pushSeq`/
+ *   `reconcilePending`。
+ *
+ * **唯一例外**：`consumedShards`/`seenSnapshots` 描述「本机数据相对同步线的消费进度」，
+ * 属于本机数据的一部分而非独立于数据的设备属性——不入备份（数据与进度必须同源），
+ * 恢复时也**不保留**（[restoreFrom] 归零，见其 KDoc）；这是「恢复时保留本机现值」机制的
+ * 唯一例外。`pushSeq`（单调计数，随机后缀兜底唯一性）与 `reconcilePending`（对云端清单的
+ * 义务，与本地数据无关）照旧保留。
  */
 private val DEVICE_LOCAL_SETTINGS_KEYS = setOf(
     DEVICE_ID_SETTING_KEY,
@@ -43,6 +55,12 @@ private val DEVICE_LOCAL_SETTINGS_KEYS = setOf(
     // 对时偏移是「本机钟相对服务器钟」的差值（v0.4 Task 4）：随备份走到他机会把 A 机偏移
     // 套到 B 机钟上；恢复时保留本机现值，下次同步会重新采样校正
     KEY_CLOCK_OFFSET_MS,
+    // 同步进度态（v0.4 manifest v2）：进度随本机数据走、义务与计数随本机行为走，均不得
+    // 随备份迁移；恢复时的差异处理见 restoreFrom
+    KEY_CONSUMED_SHARDS,
+    KEY_SEEN_SNAPSHOTS,
+    KEY_PUSH_SEQ,
+    KEY_RECONCILE_PENDING,
 )
 
 /**
@@ -133,6 +151,15 @@ class BackupManager(
      * 清库前先读出本机现值，回填后原样写回：同机恢复设备身份与同步配置不变；异机恢复保留
      * 本机值、备份来源设备的值不覆盖进来（旧版本备份文件里残留的本机态键同样滤除）；
      * `deviceId` 读出为 null 时以构造注入的 deviceId 兜底，保证恢复后设备身份必在。
+     *
+     * **消费进度归零（本机态「恢复时保留」的唯一例外）**：`consumedShards`/`seenSnapshots`
+     * 在回填完成后删除（缺失即空集）。进度描述「本机数据已消费到同步线的哪个位置」，数据被
+     * 换成备份内容后这份进度就是假的——(a) 备份之后从云端消费过的他人变更在本机已不存在，
+     * 却因「已消费」永不再拉，设备间永久静默分叉；(b) 更危险的是恢复过的设备带着过期进度
+     * 通过「清单分片全部已消费」的压实前置检查，用回滚后的数据压实，清单清空后那批分片的
+     * 数据就从同步线上消失。归零后的语义结论：恢复 = 本地数据回滚到备份；下次同步按 LWW
+     * 重新对齐同步线（已同步过的变更会回来，未同步过的变更被干净撤销）。`pushSeq`（单调
+     * 计数，随机后缀兜底唯一性）与 `reconcilePending`（对云端清单的义务，与本地数据无关）照旧保留。
      */
     suspend fun restoreFrom(file: File) {
         val data = withContext(Dispatchers.IO) { json.decodeFromString<BackupFile>(file.readText()) }
@@ -160,6 +187,9 @@ class BackupManager(
                 if (localValues[DEVICE_ID_SETTING_KEY] == null) {
                     db.settingDao().put(SettingEntity(DEVICE_ID_SETTING_KEY, deviceId))
                 }
+                // 消费进度归零（见 KDoc「消费进度归零」段）：数据已回滚，进度必须一并作废
+                db.settingDao().delete(KEY_CONSUMED_SHARDS)
+                db.settingDao().delete(KEY_SEEN_SNAPSHOTS)
             }
             if (db.currencyDao().countAll() == 0L) {
                 db.currencyDao().upsertAll(DefaultFx.defs(System.currentTimeMillis(), deviceId))

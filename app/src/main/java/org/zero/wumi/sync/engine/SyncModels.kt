@@ -23,21 +23,34 @@ import org.zero.wumi.data.local.entity.TransactionEntity
  * 不用反射序列化（kotlinx 反射依赖额外 artifact，且映射显式可钉死字段集）。
  */
 
-/** 同步线共享 JSON 配置；encodeDefaults 保证 repoVersion 等默认值显式落盘（对齐 JsonExporter 先例）。 */
-val SyncJson: Json = Json { encodeDefaults = true }
+/**
+ * 同步线共享 JSON 配置。
+ *
+ * - encodeDefaults：repoVersion 等默认值字段必须显式落盘（对齐 JsonExporter 先例）；
+ * - ignoreUnknownKeys：v1 旧清单（含 `opsCursor`/`latestSnapshot` 等已废弃键）能被解码出
+ *   `repoVersion = 1`，交由 SyncEngine 的版本门禁显式拒绝——静默丢字段错乱不如明确报错。
+ */
+val SyncJson: Json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
 
-/** 云端仓库清单。If-Match 乐观锁载体，`repoVersion` 冲突时重读重试（SyncEngine 负责轮次）。 */
+/**
+ * 云端仓库清单 v2。If-Match 乐观锁载体，云端仓库的唯一事实源：现存哪些分片与快照、有哪些设备。
+ *
+ * v2 起以「路径清单登记」替代 v1 的整数水位：坚果云不支持 `If-None-Match: *` 的仅创建语义
+ * （实测对已存在文件返回 204 照常覆盖），同号分片会互相覆盖；新模型下分片/快照文件名全局唯一、
+ * 物理不可覆盖，清单只登记路径，消费方按「清单 − 本机已见集合」拉取，一致性只依赖清单的
+ * If-Match 比对交换（坚果云实测支持）。
+ */
 @Serializable
 data class Manifest(
-    val repoVersion: Int = 1,
-    /** deviceId → 该设备已完整消费的最大 ops 片号（消费水位：增量拉取自此之后起步，未注册设备从 0 消费）。 */
-    val devices: Map<String, Long>,
-    /** 已存在的最大 ops 片号（seq 与之对齐，1 起递增）。 */
-    val opsCursor: Int,
-    /** 最新快照文件名；尚无快照为 null。 */
-    val latestSnapshot: String?,
+    val repoVersion: Int = 2,
+    /** 仓库现存分片的仓内相对路径清单（追加式；压实后清空）。 */
+    val shards: List<String> = emptyList(),
+    /** 有效快照的仓内相对路径清单（首初始化/压实时写入；并发首初始化可暂存多个，压实收敛为单个）。 */
+    val latestSnapshots: List<String> = emptyList(),
+    /** 设备注册表：deviceId → 加入时刻（epochMillis）。仅作成员登记，不承载消费进度语义。 */
+    val devices: Map<String, Long> = emptyMap(),
     /** 口令校验值（CryptoEngine.passCheckValue 的 Base64，换口令即换库）。 */
-    val passCheck: String,
+    val passCheck: String = "",
 )
 
 /** 同步线操作条目：一条待合并的实体全量快照。 */
@@ -51,7 +64,10 @@ data class OpEntity(
     val payload: JsonObject,
 )
 
-/** 一次推送的 ops 分片。[seq] 只存数字，文件名格式化（`ops/%04d.json.enc`）由 SyncEngine 负责。 */
+/**
+ * 一次推送的 ops 分片。全局唯一性由文件名承载（`ops/%04d-<dev8>-<rand4>.json.enc`，
+ * 见 [SyncEngine]）；[seq] 仅作批内可读排序，不参与唯一性与消费进度（v2 起进度按路径集合记账）。
+ */
 @Serializable
 data class OpBatch(val seq: Int, val deviceId: String, val entities: List<OpEntity>)
 

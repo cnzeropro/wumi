@@ -32,6 +32,13 @@ class InMemoryWebDav(var fault: Fault = Fault.None) : SyncBackend {
     /** 测试注入的服务器时间（epoch 毫秒）：非 null 即作为 [lastServerTimeMs] 暴露，模拟响应 `Date` 头供对时演练。 */
     var serverTimeMs: Long? = null
 
+    /**
+     * 模拟不实现 If-None-Match 语义的服务器（如坚果云，实测对已存在文件返回 204 照常覆盖）：
+     * true 时 create-only 写入已存在的目标照常覆盖并返回 Ok；false（默认）维持规范语义
+     * （已存在 → Conflict）。供并发首初始化剧本区分两类服务器行为。
+     */
+    var createOverwritesExisting: Boolean = false
+
     /** 内存后端无 HTTP 语义：直接透出注入的服务器时间（null = 未提供）。 */
     override val lastServerTimeMs: Long? get() = serverTimeMs
 
@@ -48,9 +55,10 @@ class InMemoryWebDav(var fault: Fault = Fault.None) : SyncBackend {
         yield()
         val current = versions[path]?.get()
         when {
-            // create-only（If-None-Match: *）：目标已存在 → Conflict，防并发首初始化互清
+            // create-only（If-None-Match: *）：规范语义下目标已存在 → Conflict，防并发首初始化互清；
+            // createOverwritesExisting 开启时模拟坚果云：跳过存在性检查照常覆盖（返回 Ok）
             ifMatch == SyncBackend.IF_NONE_MATCH_CREATE ->
-                if (current != null) return PutResult.Conflict
+                if (current != null && !createOverwritesExisting) return PutResult.Conflict
             // 无条件写（ifMatch=null）或版本吻合才放行；文件不存在而 ifMatch 非空同样视为 Conflict
             ifMatch != null && (current == null || "v$current" != ifMatch) -> return PutResult.Conflict
         }

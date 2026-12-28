@@ -3,36 +3,48 @@ package org.zero.wumi.sync.engine
 import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import java.io.File
 import kotlin.math.abs
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.encodeToString
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.zero.wumi.data.backup.BackupManager
 import org.zero.wumi.data.local.WumiDatabase
 import org.zero.wumi.data.local.entity.AccountEntity
 import org.zero.wumi.data.local.entity.AccountType
 import org.zero.wumi.data.local.entity.OutboxEntity
+import org.zero.wumi.data.local.entity.SettingEntity
 import org.zero.wumi.data.local.entity.TransactionEntity
 import org.zero.wumi.data.local.entity.TxType
 import org.zero.wumi.sync.backend.FileWithEtag
 import org.zero.wumi.sync.backend.InMemoryWebDav
+import org.zero.wumi.sync.backend.PutResult
+import org.zero.wumi.sync.backend.RemoteFile
 import org.zero.wumi.sync.backend.SyncBackend
 import org.zero.wumi.sync.crypto.CryptoEngine
 import org.zero.wumi.sync.crypto.PassStore
 import org.zero.wumi.sync.engine.SyncEngine.Companion.MANIFEST_PATH
-import org.zero.wumi.sync.engine.SyncEngine.Companion.opsPath
+import org.zero.wumi.sync.engine.SyncEngine.Companion.OPS_DIR
+import org.zero.wumi.sync.engine.SyncEngine.Companion.ROOT
+import org.zero.wumi.sync.engine.SyncEngine.Companion.SNAPSHOTS_DIR
 import org.zero.wumi.time.NowProvider
 import org.zero.wumi.util.uuid7
 
 /**
- * SyncEngine 单设备会话流测试（spec §3.2 七步 + T4/T7 裁决）：
- * 首初始化 create-only 哨兵 / 双设备拉取应用 / 压实清旧片。
+ * SyncEngine 会话流测试（v0.4 manifest v2）：首初始化唯一名登记 / 双设备拉取记账 /
+ * 并发首初始化（规范服务器与覆盖型服务器两类剧本 + 对账义务跨会话）/ 比对交换失败不丢数据 /
+ * 压实（含前置门禁与无 ETag 服务器）/ 旧格式门禁 / 计数回退不撞名 / 恢复备份后进度归零重拉。
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -73,8 +85,13 @@ class SyncEngineTest {
             .allowMainThreadQueries()
             .build()
 
+    /** 旧形态引擎（未装配 settings）：进度态驻内存，仅供无需断言持久进度的用例。 */
     private fun engine(database: WumiDatabase = db, dev: String = "dev-a", clock: () -> Long = { 1_000L }) =
         SyncEngine(database, { backend }, passStore, dev, clock)
+
+    /** 生产形态引擎（装配 settings）：本机进度态四键持久化，供进度断言用例。 */
+    private fun settingsEngine(database: WumiDatabase = db, dev: String = "dev-a", clock: () -> Long = { 1_000L }) =
+        SyncEngine(database, { backend }, passStore, dev, clock, settings = database.settingDao())
 
     private fun account(dev: String = "dev-a", now: Long = 1L) = AccountEntity(
         uuid7(now), "现金", "💵", "CNY", 0, AccountType.CASH,
@@ -105,10 +122,120 @@ class SyncEngineTest {
     private suspend fun decodeManifest(): Manifest =
         SyncJson.decodeFromString<Manifest>(String(CryptoEngine.decrypt(manifestBytes(), pass), Charsets.UTF_8))
 
-    private suspend fun decodeOps(seq: Int): OpBatch =
-        SyncJson.decodeFromString<OpBatch>(String(CryptoEngine.decrypt(backend.get(opsPath(seq))!!.bytes, pass), Charsets.UTF_8))
+    private suspend fun decodeOpsAt(relative: String): OpBatch =
+        SyncJson.decodeFromString<OpBatch>(String(CryptoEngine.decrypt(backend.get("$ROOT/$relative")!!.bytes, pass), Charsets.UTF_8))
 
-    // ---- ① 首同步：首初始化 + 本地数据上推 ----
+    private fun encryptForCloud(json: String): ByteArray = CryptoEngine.encrypt(json.toByteArray(Charsets.UTF_8), pass)
+
+    // ---- 本机进度态读取（settings 直读） ----
+
+    private suspend fun readConsumedRaw(database: WumiDatabase = db): String? = database.settingDao().get(KEY_CONSUMED_SHARDS)
+
+    private suspend fun readSeenRaw(database: WumiDatabase = db): String? = database.settingDao().get(KEY_SEEN_SNAPSHOTS)
+
+    private fun decodePaths(raw: String?): Set<String> =
+        raw?.let { runCatching { SyncJson.decodeFromString<List<String>>(it) }.getOrNull()?.toSet() } ?: emptySet()
+
+    private suspend fun readConsumed(database: WumiDatabase = db): Set<String> = decodePaths(readConsumedRaw(database))
+
+    private suspend fun readSeen(database: WumiDatabase = db): Set<String> = decodePaths(readSeenRaw(database))
+
+    private suspend fun readPushSeq(database: WumiDatabase = db): String? = database.settingDao().get(KEY_PUSH_SEQ)
+
+    private suspend fun readReconcile(database: WumiDatabase = db): String? = database.settingDao().get(KEY_RECONCILE_PENDING)
+
+    // ---- 可组合的后端包装 ----
+
+    /** manifest 的 If-Match CAS 写回前 [conflicts] 次直接返回 Conflict（不落盘）；create-only 与裸 PUT 透传。 */
+    private class ManifestCasFlaker(private val inner: SyncBackend, private val conflicts: Int) : SyncBackend by inner {
+        private var left = conflicts
+
+        override suspend fun put(path: String, bytes: ByteArray, ifMatch: String?): PutResult {
+            if (path == MANIFEST_PATH && ifMatch != null && ifMatch != SyncBackend.IF_NONE_MATCH_CREATE && left > 0) {
+                left--
+                return PutResult.Conflict
+            }
+            return inner.put(path, bytes, ifMatch)
+        }
+    }
+
+    /** 模拟坚果云：PUT 成功不回 ETag（占位符 local-<时间戳>），GET 正常回真实 ETag。 */
+    private class LocalEtagBackend(private val inner: SyncBackend) : SyncBackend by inner {
+        override suspend fun put(path: String, bytes: ByteArray, ifMatch: String?): PutResult =
+            when (val r = inner.put(path, bytes, ifMatch)) {
+                is PutResult.Ok -> PutResult.Ok("local-${System.currentTimeMillis()}")
+                is PutResult.Conflict -> r
+            }
+    }
+
+    /** 屏蔽首次 manifest GET（制造并发首初始化窗口）。 */
+    private fun maskedFirstGet(inner: SyncBackend): SyncBackend = object : SyncBackend by inner {
+        private var masked = true
+
+        override suspend fun get(path: String): FileWithEtag? {
+            if (masked && path == MANIFEST_PATH) {
+                masked = false
+                return null
+            }
+            return inner.get(path)
+        }
+    }
+
+    /**
+     * 并发首初始化插入手法：B 屏蔽首次 manifest GET（看到空仓库），首次写操作（mkdir/put）钩子里
+     * 同步跑完先到者的整个会话（[inject]）；可选叠加 manifest CAS 前 [casConflicts] 次强制 Conflict。
+     */
+    private class InterleavedBackend(
+        private val inner: SyncBackend,
+        private val inject: (suspend () -> Unit)?,
+        private val casConflicts: Int = 0,
+    ) : SyncBackend by inner {
+        private var masked = true
+        private var injected = inject == null
+        private var conflictsLeft = casConflicts
+
+        override suspend fun get(path: String): FileWithEtag? {
+            if (masked && path == MANIFEST_PATH) {
+                masked = false
+                return null
+            }
+            return inner.get(path)
+        }
+
+        override suspend fun mkdir(path: String) {
+            injectOnce()
+            inner.mkdir(path)
+        }
+
+        override suspend fun put(path: String, bytes: ByteArray, ifMatch: String?): PutResult {
+            if (path == MANIFEST_PATH && ifMatch != null && ifMatch != SyncBackend.IF_NONE_MATCH_CREATE && conflictsLeft > 0) {
+                conflictsLeft--
+                return PutResult.Conflict
+            }
+            injectOnce()
+            return inner.put(path, bytes, ifMatch)
+        }
+
+        private suspend fun injectOnce() {
+            if (!injected) {
+                injected = true
+                inject?.invoke()
+            }
+        }
+    }
+
+    /** 记录每次后端调用所在线程的后端包装（行为原样委托给内存实现）。 */
+    private class ThreadRecordingBackend(private val inner: SyncBackend) : SyncBackend by inner {
+        val threads = java.util.concurrent.CopyOnWriteArrayList<String>()
+        private fun note() { threads += Thread.currentThread().name }
+
+        override suspend fun get(path: String): FileWithEtag? { note(); return inner.get(path) }
+        override suspend fun put(path: String, bytes: ByteArray, ifMatch: String?): PutResult { note(); return inner.put(path, bytes, ifMatch) }
+        override suspend fun list(path: String): List<RemoteFile> { note(); return inner.list(path) }
+        override suspend fun mkdir(path: String) { note(); inner.mkdir(path) }
+    }
+
+    // ---- ① 首同步：首初始化 + 本地数据上推 + 进度记账 ----
 
     @Test
     fun testConnection_succeeds_on_empty_backend() = runTest {
@@ -117,60 +244,71 @@ class SyncEngineTest {
     }
 
     @Test
-    fun first_sync_initializes_and_pushes_local() = runTest {
+    fun first_sync_registers_unique_shards_and_records_progress() = runTest {
         val seeded = seedTx(2500)
 
-        assertEquals(SyncEngine.SyncResult.Success, engine().sync())
+        assertEquals(SyncEngine.SyncResult.Success, settingsEngine().sync())
 
-        // 云端存在 manifest 与 ops/0001（create-only 路径建立）
-        assertNotNull(backend.get(MANIFEST_PATH))
-        assertNotNull(backend.get(opsPath(1)))
-        // manifest.devices 含本机，水位覆盖已推片号
         val manifest = decodeManifest()
-        assertTrue("dev-a must register: ${manifest.devices}", "dev-a" in manifest.devices)
-        assertEquals(1, manifest.opsCursor)
-        assertEquals(1L, manifest.devices["dev-a"])
+        // 片名全局唯一格式：ops/%04d-<dev8>-<rand4>.json.enc（随机后缀防计数回退撞名）
+        val shardPattern = Regex("""^ops/\d{4}-dev-a-[0-9a-f]{4}\.json\.enc$""")
+        assertTrue("shards must not be empty", manifest.shards.isNotEmpty())
+        manifest.shards.forEach {
+            assertTrue("shard name must be globally-unique form: $it", shardPattern.matches(it))
+        }
+        val snapPattern = Regex("""^snapshots/snap-\d+-dev-a-[0-9a-f]{4}\.json\.enc$""")
+        assertEquals(1, manifest.latestSnapshots.size)
+        assertTrue("snapshot name form: ${manifest.latestSnapshots.single()}", snapPattern.matches(manifest.latestSnapshots.single()))
+        // 设备注册（加入时刻 = 注入 clock），outbox 清空
+        assertEquals(1_000L, manifest.devices["dev-a"])
+        assertTrue(db.outboxDao().pending().isEmpty())
+        // 本机进度记账：已消费含全部已推片名、已见含快照路径
+        assertEquals(manifest.shards.toSet(), readConsumed())
+        assertEquals(manifest.latestSnapshots.toSet(), readSeen())
         // 上推内容正确（账户 + 交易都在片内）
-        val entities = decodeOps(1).entities.map { it.table to it.id }
+        val entities = decodeOpsAt(manifest.shards.single()).entities.map { it.table to it.id }
         assertTrue("account must be pushed", "account" to seeded.accountId in entities)
         assertTrue("transaction must be pushed", "transaction" to seeded.id in entities)
-        // outbox 清空
-        assertTrue(db.outboxDao().pending().isEmpty())
+        // 规范服务器上盲写=真创建，目录对账无孤儿 → 对账义务解除
+        assertEquals("false", readReconcile())
     }
 
-    // ---- ② 第二台设备：拉取并应用远端 ops ----
+    // ---- ② 第二台设备：拉取并应用远端 ops + 已见集合记账 ----
 
     @Test
-    fun second_device_pull_applies_remote_ops() = runTest {
+    fun second_device_pull_applies_remote_ops_and_records_seen_state() = runTest {
         val seeded = seedTx(2500)
-        engine().sync()
+        settingsEngine().sync()
+        val manifestBefore = decodeManifest()
 
-        // 设备 B：同一 backend、独立 in-memory 库、自己的 deviceId
+        // 设备 B：同一 backend、独立 in-memory 库、自己的 deviceId、生产形态（settings 装配）
         val dbB = newDb()
         try {
-            assertEquals(SyncEngine.SyncResult.Success, engine(dbB, "dev-b").sync())
+            assertEquals(SyncEngine.SyncResult.Success, settingsEngine(dbB, "dev-b").sync())
             val acc = dbB.accountDao().getById(seeded.accountId)
             assertNotNull("B must pull A's account", acc)
             assertEquals("现金", acc!!.name)
-            val t = dbB.transactionDao().getById(seeded.id)
-            assertNotNull("B must pull A's transaction", t)
-            assertEquals(2500L, t!!.amountMinor)
+            assertEquals(2500L, dbB.transactionDao().getById(seeded.id)!!.amountMinor)
+            // B 的已见集合覆盖 A 的片名与快照路径
+            assertEquals(manifestBefore.shards.toSet(), readConsumed(dbB))
+            assertEquals(manifestBefore.latestSnapshots.toSet(), readSeen(dbB))
         } finally {
             dbB.close()
         }
     }
 
-    // ---- ③ 首初始化 create-only 哨兵：不清他人 manifest ----
+    // ---- ③ 并发首初始化 ----
 
     @Test
-    fun first_init_uses_create_only_sentinel() = runTest {
+    fun concurrent_first_init_spec_server_appends_via_normal_path_without_listing() = runTest {
         val seeded = seedTx(2500)
-        engine().sync()
+        settingsEngine().sync()
 
-        // B 处于并发首初始化窗口：第一次 manifest GET 恰逢 404（模拟竞态），
-        // 后续请求走真实 backend——B 的 manifest 写入必须被 create-only 哨兵拒绝，
-        // 落回正常同步流，A 的设备注册与数据不受任何破坏
+        // 3a + 3e：规范服务器（create-only 遇已存在得 Conflict）。B 处于并发首初始化窗口
+        //（首次 manifest GET 恰逢 404），后续走真实 backend——B 落回常规路径追加登记，
+        // A 的设备注册与数据不受任何破坏；且「盲写未落地」的会话不列目录（不触发对账）
         var masked = true
+        var lists = 0
         val racing = object : SyncBackend by backend {
             override suspend fun get(path: String): FileWithEtag? {
                 if (masked && path == MANIFEST_PATH) {
@@ -179,56 +317,395 @@ class SyncEngineTest {
                 }
                 return backend.get(path)
             }
+
+            override suspend fun list(path: String): List<RemoteFile> {
+                lists++
+                return backend.list(path)
+            }
         }
         val dbB = newDb()
         try {
             val accB = account("dev-b", 2L).also { dbB.accountDao().upsert(it) }
             dbB.outboxDao().enqueue(OutboxEntity(entityType = "account", recordId = accB.id, queuedAt = 2))
-            val engineB = SyncEngine(dbB, { racing }, passStore, "dev-b")
+            val engineB = SyncEngine(dbB, { racing }, passStore, "dev-b", settings = dbB.settingDao())
             assertEquals(SyncEngine.SyncResult.Success, engineB.sync())
+
+            assertEquals("盲写未落地（Conflict）不得列目录对账", 0, lists)
+            assertEquals("false", readReconcile(dbB))
 
             val manifest = decodeManifest()
             assertTrue("A's registration must survive", "dev-a" in manifest.devices)
-            assertTrue("B must register via normal sync", "dev-b" in manifest.devices)
-            // B 走正常同步后拿到 A 的数据；A 侧（原库）不因 B 的首初始化丢行
-            assertNotNull(dbB.accountDao().getById(seeded.accountId))
-            assertNotNull(db.accountDao().getById(seeded.accountId))
+            assertTrue("B must register via normal path", "dev-b" in manifest.devices)
+            assertTrue(manifest.shards.any { "-dev-a-" in it })
+            assertTrue(manifest.shards.any { "-dev-b-" in it })
+            assertEquals(2, manifest.latestSnapshots.size)
+            // 双方数据互见、双方 outbox 清空
+            assertNotNull("B 拿到 A 的数据", dbB.accountDao().getById(seeded.accountId))
+            assertTrue(dbB.outboxDao().pending().isEmpty())
+            assertTrue(db.outboxDao().pending().isEmpty())
+            assertThirdDeviceSeesBoth(seeded.id)
         } finally {
             dbB.close()
         }
     }
 
-    // ---- ④ 压实：片数超限后全量快照 + 清旧片（保留 10）----
+    @Test
+    fun concurrent_first_init_overwrite_server_later_writer_lands_first() = runTest {
+        // 3b：覆盖型服务器（坚果云行为）。A 首初始化盲写清单后、回读前，B 的整个会话插入并
+        // 覆盖 A 的清单 → A 回读到 B 的清单 → 追加登记自己（回读只能发现更早的覆盖，
+        // 这里 B 比 A 晚落地，A 读到的恰是 B 的清单）
+        backend.createOverwritesExisting = true
+        val seeded = seedTx(2500)
+
+        val dbB = newDb()
+        try {
+            val accB = account("dev-b", 2L).also { dbB.accountDao().upsert(it) }
+            dbB.outboxDao().enqueue(OutboxEntity(entityType = "account", recordId = accB.id, queuedAt = 2))
+            val engineB = SyncEngine(dbB, { maskedFirstGet(backend) }, passStore, "dev-b", settings = dbB.settingDao())
+
+            var bInjected = false
+            val racingA = object : SyncBackend by backend {
+                override suspend fun put(path: String, bytes: ByteArray, ifMatch: String?): PutResult {
+                    val result = backend.put(path, bytes, ifMatch)
+                    if (!bInjected && path == MANIFEST_PATH && ifMatch == SyncBackend.IF_NONE_MATCH_CREATE) {
+                        bInjected = true
+                        assertEquals(SyncEngine.SyncResult.Success, engineB.sync()) // B 整会话在 A 的盲写后同步跑完
+                    }
+                    return result
+                }
+            }
+            val engineA = SyncEngine(db, { racingA }, passStore, "dev-a", settings = db.settingDao())
+            assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
+
+            val manifest = decodeManifest()
+            assertTrue("dev-a" in manifest.devices)
+            assertTrue("dev-b" in manifest.devices)
+            assertEquals("两台的分片都在清单", 2, manifest.shards.size)
+            assertEquals("两台的快照都在清单", 2, manifest.latestSnapshots.size)
+            // 双向数据互见 + 双方 outbox 清空 + 义务均解除
+            assertNotNull("B 拿到 A 的数据", dbB.accountDao().getById(seeded.accountId))
+            assertNotNull("A 拿到 B 的数据", db.accountDao().getById(accB.id))
+            assertTrue(dbB.outboxDao().pending().isEmpty())
+            assertTrue(db.outboxDao().pending().isEmpty())
+            assertEquals("false", readReconcile())
+            assertEquals("false", readReconcile(dbB))
+            assertThirdDeviceSeesBoth(seeded.id)
+        } finally {
+            dbB.close()
+        }
+    }
 
     @Test
-    fun compaction_snapshots_and_clears_old_shards() = runTest {
-        var now = 1_000L
-        val engineA = engine(clock = { now })
-        // 12 次写+同步 → 12 个 ops 片，超过保留阈值 10 触发压实
-        repeat(12) { i ->
-            seedTx(100L + i, now = now)
-            now += 1
+    fun concurrent_first_init_overwrite_server_reconciles_after_earlier_writer_finished() = runTest {
+        // 3c（原规格漏洞的 interleaving，最重要）：A、B 的首 GET 都为空 → A 整个会话跑完
+        //（已回读确认、outbox 已删、义务已清）→ B 才上传并盲写覆盖 → B 收尾目录对账，
+        // 把被自己抹掉的 A 的登记重新登记回去
+        backend.createOverwritesExisting = true
+        val seeded = seedTx(2500)
+        val engineA = settingsEngine()
+
+        val dbB = newDb()
+        try {
+            val accB = account("dev-b", 2L).also { dbB.accountDao().upsert(it) }
+            dbB.outboxDao().enqueue(OutboxEntity(entityType = "account", recordId = accB.id, queuedAt = 2))
+            val racingB = InterleavedBackend(backend, inject = { assertEquals(SyncEngine.SyncResult.Success, engineA.sync()) })
+            val engineB = SyncEngine(dbB, { racingB }, passStore, "dev-b", settings = dbB.settingDao())
+            assertEquals(SyncEngine.SyncResult.Success, engineB.sync())
+
+            // B 通过对账拿到 A 的数据；A 的登记被 B 的盲写抹掉后由 B 重新登记（清单同时含两台文件）
+            assertNotNull("B 经对账拿到 A 的数据", dbB.accountDao().getById(seeded.accountId))
+            var manifest = decodeManifest()
+            assertTrue(manifest.shards.any { "-dev-a-" in it })
+            assertTrue(manifest.shards.any { "-dev-b-" in it })
+            assertEquals(2, manifest.latestSnapshots.size)
+            // A 的设备注册随清单被覆盖而丢失（片名里只有 dev8，恢复不了完整 id）——A 再同步一次补登记
+            assertFalse("A 的注册被盲写抹掉（需再同步补登记）", "dev-a" in manifest.devices)
             assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
+            manifest = decodeManifest()
+            assertTrue("dev-a" in manifest.devices)
+            assertTrue("dev-b" in manifest.devices)
+            assertNotNull("A 再同步后拿到 B 的数据", db.accountDao().getById(accB.id))
+            // 双方 outbox 均清空（A 首会话已清，B 经登记收尾清）+ 义务解除
+            assertTrue(db.outboxDao().pending().isEmpty())
+            assertTrue(dbB.outboxDao().pending().isEmpty())
+            assertEquals("false", readReconcile())
+            assertEquals("false", readReconcile(dbB))
+            assertThirdDeviceSeesBoth(seeded.id)
+        } finally {
+            dbB.close()
         }
+    }
 
-        val manifest = decodeManifest()
-        assertNotNull("compaction must upload snapshot", manifest.latestSnapshot)
-        // 旧片被清空（解密为空批次），新片保留数据
-        assertTrue("shard 1 must be emptied", decodeOps(1).entities.isEmpty())
-        assertTrue("shard 2 must be emptied", decodeOps(2).entities.isEmpty())
-        assertTrue("shard 12 must keep content", decodeOps(12).entities.isNotEmpty())
+    @Test
+    fun reconcile_obligation_survives_conflict_exhaustion_and_completes_next_session() = runTest {
+        // 3d：3c 场景中 B 收尾的 If-Match 写回连续冲突到会话 Failed → 义务保持、outbox 完整；
+        // 下一次会话（不再注入冲突）完成对账登记并清标志
+        backend.createOverwritesExisting = true
+        val seeded = seedTx(2500)
+        val engineA = settingsEngine()
 
-        // 新设备 C：从快照 + 余片拿到全部 12 笔交易
+        val dbB = newDb()
+        try {
+            val accB = account("dev-b", 2L).also { dbB.accountDao().upsert(it) }
+            dbB.outboxDao().enqueue(OutboxEntity(entityType = "account", recordId = accB.id, queuedAt = 2))
+            // 轮次 1=首初始化（create-only 不受影响），轮次 2、3 的 CAS 两次 Conflict → Failed
+            val racingB = InterleavedBackend(backend, inject = { assertEquals(SyncEngine.SyncResult.Success, engineA.sync()) }, casConflicts = 2)
+            val engineB = SyncEngine(dbB, { racingB }, passStore, "dev-b", settings = dbB.settingDao())
+            assertEquals(SyncEngine.SyncResult.Failed("云端冲突重试超过 3 轮"), engineB.sync())
+
+            assertEquals("义务跨会话保留", "true", readReconcile(dbB))
+            assertTrue("outbox must survive", dbB.outboxDao().pending().isNotEmpty())
+            assertNotNull("数据面拉取在 CAS 之前完成", dbB.accountDao().getById(seeded.accountId))
+
+            // 下一次会话：完成登记对账并清标志
+            val engineB2 = SyncEngine(dbB, { backend }, passStore, "dev-b", settings = dbB.settingDao())
+            assertEquals(SyncEngine.SyncResult.Success, engineB2.sync())
+            assertEquals("false", readReconcile(dbB))
+            assertTrue(dbB.outboxDao().pending().isEmpty())
+            val manifest = decodeManifest()
+            assertTrue("A 的分片经对账回到清单", manifest.shards.any { "-dev-a-" in it })
+            assertTrue(manifest.shards.any { "-dev-b-" in it })
+            assertTrue(manifest.latestSnapshots.any { "-dev-a-" in it })
+        } finally {
+            dbB.close()
+        }
+    }
+
+    /** 第三台全新设备同步后能看到两台数据（3a–3c 共用断言）。 */
+    private suspend fun assertThirdDeviceSeesBoth(seededTxId: String) {
         val dbC = newDb()
         try {
             assertEquals(SyncEngine.SyncResult.Success, engine(dbC, "dev-c").sync())
-            assertEquals(12, dbC.transactionDao().allForBackup().size)
+            assertNotNull("C 看到 A 的数据", dbC.transactionDao().getById(seededTxId))
+            assertEquals(2, dbC.accountDao().allForBackup().size)
         } finally {
             dbC.close()
         }
     }
 
-    // ---- ⑤ 对时采样（v0.4 Task 4）：会话结束把后端服务器时间样本写入 NowProvider ----
+    // ---- ④ 比对交换失败不丢数据 ----
+
+    @Test
+    fun cas_conflict_replays_next_round_without_duplicating_shards() = runTest {
+        val seeded = seedTx(2500)
+        settingsEngine().sync()
+        val shardsBefore = backend.list(OPS_DIR).size
+
+        val dbB = newDb()
+        try {
+            val accB = account("dev-b", 2L).also { dbB.accountDao().upsert(it) }
+            dbB.outboxDao().enqueue(OutboxEntity(entityType = "account", recordId = accB.id, queuedAt = 2))
+            // B 首次 CAS 登记被拒一次：下一轮重读清单后追加登记（packedSeqs 保证不重传分片）
+            val flaky = ManifestCasFlaker(backend, conflicts = 1)
+            val engineB = SyncEngine(dbB, { flaky }, passStore, "dev-b", settings = dbB.settingDao())
+            assertEquals(SyncEngine.SyncResult.Success, engineB.sync())
+
+            val manifest = decodeManifest()
+            assertTrue("清单含 B 的片", manifest.shards.any { "-dev-b-" in it })
+            assertTrue("outbox 清空", dbB.outboxDao().pending().isEmpty())
+            assertEquals("不产生重复分片", shardsBefore + 1, backend.list(OPS_DIR).size)
+        } finally {
+            dbB.close()
+        }
+    }
+
+    @Test
+    fun cas_conflict_exhaustion_preserves_outbox() = runTest {
+        val seeded = seedTx(2500)
+        settingsEngine().sync()
+
+        val dbB = newDb()
+        try {
+            val accB = account("dev-b", 2L).also { dbB.accountDao().upsert(it) }
+            dbB.outboxDao().enqueue(OutboxEntity(entityType = "account", recordId = accB.id, queuedAt = 2))
+            // 三轮 CAS 全部被拒 → Failed；outbox 完整保留（删除只发生在登记成功之后），
+            // 分片只上传过一次（不重传）
+            val flaky = ManifestCasFlaker(backend, conflicts = 99)
+            val engineB = SyncEngine(dbB, { flaky }, passStore, "dev-b", settings = dbB.settingDao())
+            assertEquals(SyncEngine.SyncResult.Failed("云端冲突重试超过 3 轮"), engineB.sync())
+
+            assertTrue("outbox 完整保留", dbB.outboxDao().pending().isNotEmpty())
+            assertEquals("分片只上传一次", 2, backend.list(OPS_DIR).size)
+            assertFalse("登记未成功，清单不含 B 的片", decodeManifest().shards.any { "-dev-b-" in it })
+        } finally {
+            dbB.close()
+        }
+    }
+
+    // ---- ⑤ 压实 ----
+
+    /**
+     * 压实前置布置（降低测试负载，替代 12 次真实写+同步）：真实首同步（1 片）后，
+     * 直接上传 [extra] 个可解密的空批次分片并改写清单列为现存——仓库达到 1+extra 片，
+     * 与多会话累积在引擎视角（清单计数、拉取、消费）完全等价。
+     */
+    private suspend fun growShardCount(extra: Int) {
+        val current = decodeManifest()
+        val fillers = (1..extra).map { "ops/9${it.toString().padStart(3, '0')}-filler0-aaaa.json.enc" }
+        fillers.forEach { name ->
+            backend.put("$ROOT/$name", encryptForCloud(SyncJson.encodeToString(OpBatch(0, "filler", emptyList()))), null)
+        }
+        backend.put(MANIFEST_PATH, encryptForCloud(SyncJson.encodeToString(current.copy(shards = current.shards + fillers))), null)
+    }
+
+    @Test
+    fun compaction_swaps_manifest_to_single_snapshot() = runTest {
+        var now = 1_000L
+        val engineA = SyncEngine(db, { backend }, passStore, "dev-a", clock = { now }, settings = db.settingDao())
+        seedTx(100, now = now)
+        assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
+        seedTx(200, now = ++now)
+        growShardCount(extra = 10) // 清单 11 片 > KEEP_SHARDS=10
+        assertEquals(SyncEngine.SyncResult.Success, engineA.sync()) // 登记第 12 片 → 触发压实
+
+        val manifest = decodeManifest()
+        assertTrue("压实后清单分片清空: ${manifest.shards}", manifest.shards.isEmpty())
+        assertEquals(1, manifest.latestSnapshots.size)
+        // 本地消费进度随压实重置（新快照即本机全量，无需再拉）
+        assertEquals(emptySet<String>(), readConsumed())
+        assertEquals(manifest.latestSnapshots.toSet(), readSeen())
+        // 云端旧分片不删除（不在清单里即不会被拉取，清理留待 v1.0 delete 原语）
+        assertEquals("1 真实 + 10 filler + 1 新 = 12 个文件仍在", 12, backend.list(OPS_DIR).size)
+
+        // 另一台设备同步后数据完整（从新快照拿全量）
+        val dbC = newDb()
+        try {
+            assertEquals(SyncEngine.SyncResult.Success, engine(dbC, "dev-c").sync())
+            assertEquals(2, dbC.transactionDao().allForBackup().size)
+        } finally {
+            dbC.close()
+        }
+    }
+
+    @Test
+    fun compaction_works_when_server_returns_no_etag_on_put() = runTest {
+        // 5c：坚果云实测 PUT 不回 ETag（占位符 local-<ts>）——压实不得沿用主流程写回的 etag，
+        // 必须自己 GET 取真实 etag，否则每轮 412、压实从未生效（v0.3 真机实证）
+        var now = 1_000L
+        val noEtag = LocalEtagBackend(backend)
+        val engineA = SyncEngine(db, { noEtag }, passStore, "dev-a", clock = { now }, settings = db.settingDao())
+        seedTx(100, now = now)
+        assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
+        seedTx(200, now = ++now)
+        growShardCount(extra = 10)
+        assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
+
+        val manifest = decodeManifest()
+        assertTrue("无 ETag 服务器上压实仍成功: ${manifest.shards}", manifest.shards.isEmpty())
+        assertEquals(1, manifest.latestSnapshots.size)
+        assertEquals(emptySet<String>(), readConsumed())
+        assertEquals(manifest.latestSnapshots.toSet(), readSeen())
+
+        val dbC = newDb()
+        try {
+            assertEquals(SyncEngine.SyncResult.Success, engine(dbC, "dev-c").sync())
+            assertEquals(2, dbC.transactionDao().allForBackup().size)
+        } finally {
+            dbC.close()
+        }
+    }
+
+    @Test
+    fun compaction_skipped_when_a_listed_shard_is_corrupt() = runTest {
+        // 5b：清单超阈值但其中 1 片字节损坏（本机拿不到）→ 不压实——清空清单会让那片的
+        // 数据从同步线上消失；会话仍 Success（损坏片跳过）
+        val engineA = SyncEngine(db, { backend }, passStore, "dev-a", clock = { 1_000L }, settings = db.settingDao())
+        seedTx(100)
+        assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
+        growShardCount(extra = 10) // 11 片超阈值
+        val corruptRelative = decodeManifest().shards.last()
+        val broken = backend.get("$ROOT/$corruptRelative")!!.bytes.copyOf()
+        broken[broken.size - 1] = (broken[broken.size - 1].toInt() xor 0x01).toByte()
+        backend.put("$ROOT/$corruptRelative", broken, null)
+
+        val shardsBefore = decodeManifest().shards
+        val snapsBefore = backend.list(SNAPSHOTS_DIR).size
+        assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
+
+        assertEquals("清单分片不变（不压实）", shardsBefore, decodeManifest().shards)
+        assertEquals("无新快照上传", snapsBefore, backend.list(SNAPSHOTS_DIR).size)
+        assertFalse("损坏片未进已见集合（下次同步重试）", readConsumed().contains(corruptRelative))
+    }
+
+    // ---- ⑥ 格式门禁 ----
+
+    @Test
+    fun legacy_repo_version_is_rejected_without_touching_anything() = runTest {
+        val legacyJson = """
+            {"repoVersion":1,"devices":{"old-dev":5},"opsCursor":5,
+             "latestSnapshot":"snapshots/snap-1.json.enc","passCheck":"whatever"}
+        """.trimIndent()
+        backend.put(MANIFEST_PATH, encryptForCloud(legacyJson), null)
+        val seeded = seedTx(2500)
+        val manifestBefore = backend.get(MANIFEST_PATH)!!.bytes.copyOf()
+        val txCount = db.transactionDao().allForBackup().size
+        val outboxCount = db.outboxDao().pending().size
+
+        val result = settingsEngine().sync()
+
+        assertEquals(SyncEngine.SyncResult.Failed("仓库格式过旧，请清空云端同步目录后重新配置"), result)
+        assertEquals("本地数据未被改动", txCount, db.transactionDao().allForBackup().size)
+        assertEquals("outbox 未被改动", outboxCount, db.outboxDao().pending().size)
+        assertArrayEquals("云端清单字节不变", manifestBefore, backend.get(MANIFEST_PATH)!!.bytes)
+    }
+
+    // ---- ⑦ 计数回退不撞名 ----
+
+    @Test
+    fun push_seq_rollback_does_not_collide_with_existing_names() = runTest {
+        val engineA = settingsEngine()
+        seedTx(100)
+        assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
+        val firstShards = decodeManifest().shards.toSet()
+        assertEquals("1", readPushSeq())
+
+        // 模拟恢复旧备份导致计数回退：新片名必须与清单里已有片名全部不同（随机后缀兜底）
+        db.settingDao().put(SettingEntity(KEY_PUSH_SEQ, "0"))
+        seedTx(200)
+        assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
+
+        val shards = decodeManifest().shards
+        assertEquals("清单内无重名", shards.size, shards.toSet().size)
+        val newOnes = shards.filter { it !in firstShards }
+        assertEquals("恰好一片新片且与旧片不撞名", 1, newOnes.size)
+    }
+
+    // ---- ⑧ 恢复备份后进度归零、重拉已消费分片 ----
+
+    @Test
+    fun restoring_backup_wipes_progress_and_repulls_consumed_shards() = runTest {
+        val seeded = seedTx(2500)
+        settingsEngine().sync()
+
+        val dbB = newDb()
+        val dir = File(ApplicationProvider.getApplicationContext<Context>().filesDir, "backups-sync-test").apply { mkdirs() }
+        try {
+            val mgrB = BackupManager(dbB, dir, "dev-b")
+            val backup = mgrB.backupNow() // 旧备份：不含 A 的任何记录（B 同步前拍）
+            seedTx(999, "dev-b", now = 2L, database = dbB)
+            val engineB = SyncEngine(dbB, { backend }, passStore, "dev-b", settings = dbB.settingDao())
+            assertEquals(SyncEngine.SyncResult.Success, engineB.sync())
+            assertNotNull("同步后 B 有 A 的记录", dbB.transactionDao().getById(seeded.id))
+            assertTrue(readConsumed(dbB).isNotEmpty())
+            assertEquals("1", readPushSeq(dbB))
+
+            // 恢复旧备份：数据回滚、消费进度归零（pushSeq 等本机态保留）
+            mgrB.restoreFrom(backup)
+            assertNull("A 的记录随回滚消失", dbB.transactionDao().getById(seeded.id))
+            assertNull("消费进度归零", readConsumedRaw(dbB))
+            assertNull(readSeenRaw(dbB))
+            assertEquals("单调计数保留", "1", readPushSeq(dbB))
+
+            // 再同步：进度归零 → A 的分片重新拉取，记录回来（LWW 重新对齐同步线）
+            assertEquals(SyncEngine.SyncResult.Success, engineB.sync())
+            assertNotNull("进度归零后重拉 A 的分片", dbB.transactionDao().getById(seeded.id))
+        } finally {
+            dbB.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    // ---- ⑨ 会话线程与异常映射（既有防线） ----
 
     @Test
     fun sync_samples_server_time_into_now_provider() = runTest {
@@ -240,19 +717,10 @@ class SyncEngineTest {
             SyncEngine(db, { backend }, passStore, "dev-a", nowProvider = nowProvider).sync(),
         )
 
-        // offset = serverTimeMs − 采样时刻 ≈ +120s（±2s 容设置样本到断言间的执行间隙）
-        assertTrue("offset ${nowProvider.offset()}", abs(nowProvider.offset() - 120_000L) <= 2_000)
-    }
-
-    /** 记录每次后端调用所在线程的后端包装（行为原样委托给内存实现）。 */
-    private class ThreadRecordingBackend(private val inner: SyncBackend) : SyncBackend by inner {
-        val threads = java.util.concurrent.CopyOnWriteArrayList<String>()
-        private fun note() { threads += Thread.currentThread().name }
-
-        override suspend fun get(path: String): FileWithEtag? { note(); return inner.get(path) }
-        override suspend fun put(path: String, bytes: ByteArray, ifMatch: String?): org.zero.wumi.sync.backend.PutResult { note(); return inner.put(path, bytes, ifMatch) }
-        override suspend fun list(path: String): List<org.zero.wumi.sync.backend.RemoteFile> { note(); return inner.list(path) }
-        override suspend fun mkdir(path: String) { note(); inner.mkdir(path) }
+        // offset = serverTimeMs − 采样时刻 ≈ +120s。采样在会话结束时（样本为会话内最后一个响应的
+        // Date 头），v0.4 流程的会话体含 3 次加解密（各 210k 迭代 PBKDF2），负载下耗时秒级——
+        // 容差 ±10s 吸收会话时长，仍足以钉住「确有采样、符号与量级正确」
+        assertTrue("offset ${nowProvider.offset()}", abs(nowProvider.offset() - 120_000L) <= 10_000)
     }
 
     /**
@@ -270,8 +738,6 @@ class SyncEngineTest {
         assertTrue("会话应产生后端调用", recording.threads.isNotEmpty())
         assertTrue("会话体不得在调用方线程执行：${recording.threads}", recording.threads.none { it == caller })
     }
-
-    // ---- ⑥ 非预期异常：固定中文文案（v0.4 Task 5）----
 
     /**
      * 后端工厂抛非预期异常（如畸形服务器地址的 IllegalArgumentException）时，

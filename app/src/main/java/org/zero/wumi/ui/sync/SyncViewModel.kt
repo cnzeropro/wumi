@@ -20,6 +20,10 @@ import org.zero.wumi.di.KEY_SYNC_DAV_PASS
 import org.zero.wumi.di.KEY_SYNC_URL
 import org.zero.wumi.di.KEY_SYNC_USER
 import org.zero.wumi.sync.crypto.PassStore
+import org.zero.wumi.sync.engine.KEY_CONSUMED_SHARDS
+import org.zero.wumi.sync.engine.KEY_PUSH_SEQ
+import org.zero.wumi.sync.engine.KEY_RECONCILE_PENDING
+import org.zero.wumi.sync.engine.KEY_SEEN_SNAPSHOTS
 import org.zero.wumi.sync.engine.SyncEngine
 import org.zero.wumi.work.applyPeriodicSync
 import javax.inject.Inject
@@ -172,13 +176,21 @@ class SyncViewModel @Inject constructor(
         }
     }
 
-    /** 断开并清除本机配置：清同步四键 + 忘记口令 + 取消 6h 周期任务 + 引擎状态复位（角标回隐藏）。 */
+    /**
+     * 断开并清除本机配置：清同步四键 + 本机进度态四键（v0.4：consumedShards/seenSnapshots/
+     * pushSeq/reconcilePending——重连同一仓库会全量重拉并对齐，进度留着只会误导）+ 忘记口令 +
+     * 取消 6h 周期任务 + 引擎状态复位（角标回隐藏）。
+     */
     fun disconnect(): Job = viewModelScope.launch {
         userActed = true
         settingDao.delete(KEY_SYNC_URL)
         settingDao.delete(KEY_SYNC_USER)
         settingDao.delete(KEY_SYNC_DAV_PASS)
         settingDao.delete(KEY_LAST_SYNC_AT)
+        settingDao.delete(KEY_CONSUMED_SHARDS)
+        settingDao.delete(KEY_SEEN_SNAPSHOTS)
+        settingDao.delete(KEY_PUSH_SEQ)
+        settingDao.delete(KEY_RECONCILE_PENDING)
         passStore.clear()
         applyPeriodicSync(context, settingDao) // syncUrl 已清 → 周期任务取消
         engine.resetState()

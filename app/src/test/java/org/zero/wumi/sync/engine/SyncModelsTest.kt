@@ -16,11 +16,12 @@ import org.zero.wumi.data.local.entity.TxSource
 import org.zero.wumi.data.local.entity.TxType
 
 /**
- * manifest/ops 序列化模型测试：JSON 往返、中文不乱码、四实体 toJson→fromJson 逐字段相等。
+ * manifest/ops 序列化模型测试：manifest v2 往返与 v1 旧格式解码、中文不乱码、
+ * 四实体 toJson→fromJson 逐字段相等。
  */
 class SyncModelsTest {
-    // 与 SyncJson 同配置，走真实编码路径（encodeDefaults 保证 repoVersion 落盘）
-    private val json = Json { encodeDefaults = true }
+    // 与 SyncJson 同源配置（encodeDefaults 保证 repoVersion 落盘）；旧格式解码用例直接用 SyncJson
+    private val json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
 
     private val deviceId = "device-A"
     private val uuid1 = "01900000-0000-7000-8000-000000000001"
@@ -97,28 +98,44 @@ class SyncModelsTest {
     )
 
     @Test
-    fun manifest_round_trip_keeps_fields() {
+    fun manifest_v2_round_trip_keeps_fields() {
         val m = Manifest(
+            shards = listOf("ops/0001-dev-a1b2-9f3c.json.enc", "ops/0002-dev-b3c4-01af.json.enc"),
+            latestSnapshots = listOf("snapshots/snap-1710000000000-dev-a1b2-9f3c.json.enc"),
             devices = mapOf("device-A" to 1710000000000L, "device-B" to 1720000000000L),
-            opsCursor = 42,
-            latestSnapshot = "snapshot/2026-10-14T00-00.json.enc",
             passCheck = "QUJDRA==",
         )
         val text = json.encodeToString(m)
         // repoVersion 是默认值字段，必须显式落盘防格式漂移
-        assertTrue("repoVersion must be encoded: $text", text.contains("\"repoVersion\":1"))
+        assertTrue("repoVersion must be encoded: $text", text.contains("\"repoVersion\":2"))
         assertEquals(m, json.decodeFromString<Manifest>(text))
     }
 
     @Test
-    fun manifest_latest_snapshot_null_round_trip() {
-        val m = Manifest(
-            devices = emptyMap(),
-            opsCursor = 0,
-            latestSnapshot = null,
-            passCheck = "QQ==",
-        )
+    fun manifest_v2_defaults_round_trip() {
+        val m = Manifest(passCheck = "QQ==")
         assertEquals(m, json.decodeFromString<Manifest>(json.encodeToString(m)))
+    }
+
+    @Test
+    fun manifest_decodes_v1_json_with_legacy_keys_for_version_gate() {
+        // v1 旧清单（含已废弃的 opsCursor/latestSnapshot 与 devices 水位语义）：ignoreUnknownKeys
+        // 使其可解码且 repoVersion == 1——证明版本门禁（SyncEngine 的 repoVersion < 2 拒绝）
+        // 能拿到判定依据，而不是在反序列化就崩掉
+        val legacy = """
+            {
+              "repoVersion": 1,
+              "devices": {"device-A": 42},
+              "opsCursor": 42,
+              "latestSnapshot": "snapshots/snap-2026.json.enc",
+              "passCheck": "QUJDRA=="
+            }
+        """.trimIndent()
+        val decoded = SyncJson.decodeFromString<Manifest>(legacy)
+        assertEquals(1, decoded.repoVersion)
+        assertEquals(mapOf("device-A" to 42L), decoded.devices)
+        assertEquals(emptyList<String>(), decoded.shards)
+        assertEquals(emptyList<String>(), decoded.latestSnapshots)
     }
 
     @Test

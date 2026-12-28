@@ -3,7 +3,9 @@ package org.zero.wumi.sync.engine
 import androidx.room.withTransaction
 import android.util.Log
 import java.io.IOException
+import java.security.SecureRandom
 import java.util.Base64
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -30,34 +32,50 @@ import org.zero.wumi.di.DeviceId
 import org.zero.wumi.di.KEY_LAST_SYNC_AT
 import org.zero.wumi.di.KEY_SYNC_URL
 import org.zero.wumi.sync.backend.PutResult
-import org.zero.wumi.sync.backend.RemoteFile
 import org.zero.wumi.sync.backend.ServerBusyException
 import org.zero.wumi.sync.backend.SyncBackend
+import org.zero.wumi.time.NowProvider
 import org.zero.wumi.sync.crypto.CryptoEngine
 import org.zero.wumi.sync.crypto.PassStore
 import org.zero.wumi.sync.crypto.WrongPassException
-import org.zero.wumi.time.NowProvider
 
 /**
  * 全量快照（压实与首初始化共用）：本机当前全表行的 [OpEntity] 集，云端单独成文件。
  *
- * 快照与 ops 分片同一行格式，消费侧经同一 LWW 升序回放合并——新设备（未注册水位）
- * 先应用快照再消费余片，混合回放天然收敛。
+ * 快照与 ops 分片同一行格式，消费侧经同一 LWW 升序回放合并——新设备先应用清单快照
+ * 再消费余片（或混合同轮回放），天然收敛。
  */
 @Serializable
 private data class Snapshot(val entities: List<OpEntity>)
 
+/** 目录对账发现的「清单外文件」：仓内相对路径（对账义务方重新登记的候选）。 */
+private data class UnlistedFiles(val shards: List<String>, val snapshots: List<String>)
+
 /**
- * 同步会话引擎（spec §3.2 七步）：本地 Room 唯一真相源不变，云端只存密文分片。
+ * 同步会话引擎（v0.4 manifest v2）：本地 Room 唯一真相源不变，云端只存密文分片。
  *
- * 会话流程：
- * ① GET manifest（404 → 首初始化：快照 + outbox 首片 + manifest 全部 create-only 上传）；
- * ② 口令校验值比对（decrypt 失败或 passCheck 不符 → 终止，绝不拉错数据）；
- * ③ 按本机水位拉 ops 分片 → 同 id 多版本按 (updatedAt, deviceId) 升序逐条 LWW 合并入 Room（事务内）；
- * ④ outbox 出队 → 当前行全量转 OpBatch → create-only PUT 新片（片号被占则递增重试）→ 成功后同事务删行；
- * ⑤ PUT manifest（If-Match=会话起始 ETag）→ 412 冲突回①重拉重放（≤3 轮防活锁）；
- * ⑥ ops 片数 > 10 → 全量快照上传 + 清旧片（仅清「全体已注册设备水位均已越过」的片，保留最新 10）；
- * ⑦ 本机水位（=已完整消费的最大片号）随 manifest 写回。
+ * 模型原则：**唯一性靠命名保证（物理上不可能覆盖），一致性只依赖 manifest 的 If-Match
+ * 比对交换**。坚果云对已存在文件的 `If-None-Match: *` 返回 204 照常覆盖（实测），
+ * 「仅创建」语义不存在，v0.3 依赖它的一切保证（同号分片不互踩、并发首初始化不互清）
+ * 在这类服务器上不成立。
+ *
+ * 会话流程（单一路径，首初始化不设特殊收尾）：
+ * ① GET manifest；不存在 → 首初始化：建目录，快照与 outbox 分片一律唯一名**裸 PUT**
+ *   （名字含设备前缀 + 本机计数 + 随机后缀，物理不可覆盖），随后 create-only 试写清单；
+ * ② 读到清单 → 解码 → `repoVersion < 2` 门禁（旧格式明确拒绝，不做迁移）→ passCheck 口令闸；
+ * ③ 对账（仅负有义务时，见 [KEY_RECONCILE_PENDING]）：列 ops/ 与 snapshots/ 目录，清单之外
+ *   的文件 = 可能被本机盲写抹掉的登记，重新登记回清单；
+ * ④ 拉取合并：清单片 ∪ 对账孤儿 − 本机已见集合（排除本会话自己刚推的片）逐片解密，
+ *   同 id 多版本按 (updatedAt, deviceId) 升序 LWW 合并入 Room；解密失败的片不记入已见
+ *   （下次同步重试）；合并入库与已见记账同一事务；
+ * ⑤ 推送：outbox 未打包行按 (entityType, recordId) 去重取当前行 → ≤500 条/片唯一名裸 PUT，
+ *   **不删 outbox**；
+ * ⑥ 清单登记：next = 读到的清单 + 已并入本机的孤儿 + 本会话新片/快照 + 本机设备注册；
+ *   next == manifest → 读即确认；否则 If-Match CAS 写回，Conflict 回①重拉重放（≤3 轮防活锁）；
+ * ⑦ finalize（读即确认与 CAS 成功两条出口共用）：**登记成功后才删 outbox**，同事务把新片
+ *   并入 consumedShards、快照并入 seenSnapshots、按「是否仍有未能登记的孤儿」落盘对账义务；
+ * ⑧ 压实：独立「读-判定-写」周期（见 [compactIfNeeded]），片数超限且清单分片全部已在本机
+ *   consumedShards 才执行——本次会话有片拉不下来就不压实，防止把拉不到的数据从同步线上抹掉。
  *
  * **LWW 三理论边界与防线**（T7 审查裁决 A 强制落地）：
  * - (a) 双设备带内乱序依赖：消费侧对同 id 多版本**按 updatedAt 升序**（次级 deviceId 升序）排序回放，
@@ -72,19 +90,22 @@ private data class Snapshot(val entities: List<OpEntity>)
  * 边界补充：本地保留全部墓碑（merge 返回 null 时以墓碑行 upsert 落库而非物理删），
  * 使后续到达的更旧活行仍会被本地墓碑压制——30 天物理清理属生产态治理，不在本引擎。
  *
- * 水位语义（简化口径）：manifest.devices[deviceId] = 该设备已完整消费的最大 ops 片号；
- * 新设备不在注册表 → 先应用 latestSnapshot 再从头消费全部分片。
+ * 本机进度态（settings 四键，均设备本地、不入备份）：[KEY_CONSUMED_SHARDS] /
+ * [KEY_SEEN_SNAPSHOTS]（已消费片/已应用快照的路径集合；恢复备份后由 BackupManager 归零——
+ * 数据回滚后进度即假）、[KEY_PUSH_SEQ]（分片命名计数）、[KEY_RECONCILE_PENDING]（对账义务）。
  *
  * @param db 本地库（五 DAO + outbox；合并与 outbox 删除均走库事务）
  * @param backendFactory 后端工厂：每次 sync/testConnection 现场构造 [SyncBackend]
  *   （T8 审查 Important 2 修复——注入构造好的单例会在进程启动时冻结 settings 快照，
  *   设置页保存新配置后旧凭据一直用到重启；工厂化让保存即时生效）
  * @param passStore 口令存取（Keystore 加密，见 [PassStore]）
- * @param deviceId 本机设备标识（LWW 决胜与水位注册键）
- * @param clock 时钟注入（快照命名；测试可控）
+ * @param deviceId 本机设备标识（LWW 决胜、片名前缀与设备注册键）
+ * @param clock 时钟注入（快照命名、设备加入时刻；测试可控）
  * @param scope 防抖调度作用域（@ApplicationScope 进程级单例）；null = 未装配（旧测试直构造），
  *   自动触发为无操作、状态流仅承载手动 sync 的相位
- * @param settings 键值存取（最近同步时间读写 + 已配置门禁）；null 同上
+ * @param settings 键值存取（最近同步时间 + 已配置门禁 + 本机进度态四键）；null 同上，
+ *   进度态退化为引擎内存（consumedShards/seenSnapshots/pushSeq 驻实例字段，reconcilePending
+ *   仅会话内有效），行为退化为「每次全量重拉」——保证既有直构造的测试可运行
  * @param nowProvider 对时采样落点（v0.4）：会话结束把后端 `Date` 头样本写入偏移；
  *   null = 未装配（旧测试直构造，不对时）
  */
@@ -144,6 +165,15 @@ class SyncEngine(
     @Volatile
     private var busySince = 0L
 
+    /** settings 未装配时的 consumedShards 内存镜像（退化形态，见类 KDoc）。 */
+    private var memConsumedShards: Set<String> = emptySet()
+
+    /** settings 未装配时的 seenSnapshots 内存镜像。 */
+    private var memSeenSnapshots: Set<String> = emptySet()
+
+    /** settings 未装配时的 pushSeq 内存镜像。 */
+    private var memPushSeq = 0L
+
     init {
         // 设置页历史写过的 lastSyncAt 异步回填状态（构造不做 I/O）；未装配 scope/settings 时跳过
         if (scope != null && settings != null) {
@@ -161,7 +191,8 @@ class SyncEngine(
      * 失败语义：口令未配置/错误 → [SyncResult.Failed]；网络层（IOException）→ [SyncResult.Offline]；
      * 服务端限流（[ServerBusyException]）→ [SyncResult.Failed]（busyCount 递增驱动退避，成功后清零）；
      * 其余非预期异常 → [SyncResult.Failed]（固定中文文案，Log.e 记录细节）；
-     * 分片损坏（GCM 失败/JSON 畸形）→ 跳过该片继续，不致整体失败（spec §5）。
+     * 分片损坏（GCM 失败/JSON 畸形）→ 跳过该片继续，不致整体失败（spec §5）；
+     * 旧格式仓库（repoVersion < 2）→ [SyncResult.Failed]（明确提示清空重配，不拉取不上传）。
      *
      * 状态流（Task 11）：进入即置 SYNCING；终态落 OK（同时把最近同步时间写回 settings，
      * 自动触发场景的唯一定期落点，设置页/角标共享）/ OFFLINE / FAILED+reason；取消则回 IDLE。
@@ -227,7 +258,7 @@ class SyncEngine(
     /** 同步是否已配置（syncUrl 非空）：自动触发与下拉刷新的统一门禁；未装配 settings 视为未配置。 */
     suspend fun isConfigured(): Boolean = !settings?.get(KEY_SYNC_URL).isNullOrBlank()
 
-    /** 断开同步后清空状态流（角标回到隐藏态）；lastSyncAt 键由设置页断开流程删除。 */
+    /** 断开同步后清空状态流（角标回到隐藏态）；本机进度态键由设置页断开流程删除。 */
     fun resetState() {
         _syncState.value = SyncUiState()
     }
@@ -282,90 +313,172 @@ class SyncEngine(
 
     // ---- 会话主体（≤3 轮 manifest 乐观锁重试） ----
 
+    /**
+     * 会话主体（v0.4 单一路径）。三个不变式（KDoc 按控制者裁决的推理链）：
+     *
+     * **1. 盲写者对账原则**：首初始化的 create-only 清单写入在覆盖型服务器（坚果云）上
+     * 无法区分「真创建」与「覆盖了别人」，一律记对账义务（[KEY_RECONCILE_PENDING]，
+     * 先落盘再盲写——盲写后进程被杀也不丢义务）。被盲写抹掉的只是清单里的**登记项**：
+     * 文件先于清单上传、名字全局唯一，都还在云端；负有义务的会话用目录列表对账
+     * （清单外文件 = 可能被抹掉的登记），重新登记回清单即可恢复。后到盲写者的目录列表
+     * 必然晚于先到者上传文件的时刻，所以总能发现——「写后回读」只能发现比自己**更早**
+     * 的覆盖，发现不了更晚的，目录列表对账则两者都能发现。每个盲写者只修复自己那次
+     * 盲写造成的损失。规范服务器上 create-only 得 Conflict（写未落地、不可能抹掉任何人），
+     * 当场解除义务且不列目录。
+     *
+     * **2. 读即确认**：next == 读到的清单（本机全部登记项——新片、快照、设备注册、
+     * 已并入本机的孤儿——都已在内）时无需再写，直接 finalize 收尾。这同时是首初始化
+     * 「不需要特殊收尾」的原因：盲写 Ok 后的下一轮读到自己的清单即走此路径完成 outbox
+     * 删除与已见记账；读到别人的清单（被覆盖）则走常规登记路径把自己的登记项追加回去。
+     *
+     * **3. 登记成功才删 outbox**：outbox 行只在 finalize（读即确认或 CAS 成功）的事务里
+     * 删除。CAS Conflict 轮里已上传的分片名仍有效（唯一名不会被覆盖），下一轮把它们追加
+     * 进新读到的清单即可，不必重传（[packedSeqs] 去重）；3 轮耗尽则 outbox 完整保留，
+     * 下次同步重试，数据不丢。
+     */
     private suspend fun runSession(backend: SyncBackend, pass: CharArray): SyncResult {
-        var maxPushedSeq = 0 // 本会话内已确认写上云端的最大片号（含冲突轮残留，防孤儿片丢失）
+        // —— 会话级状态（跨轮保留）——
+        var pendingOwnSnapshot: String? = null // 本会话已上传、尚未确认登记的快照路径
+        val newShards = mutableListOf<String>() // 本会话已上传的分片路径
+        val packedSeqs = mutableSetOf<Long>() // 已打包进上述分片（或确认无物可推）的 outbox 行 seq
+        val consumed = loadConsumedShards().toMutableSet()
+        val seen = loadSeenSnapshots().toMutableSet()
+        var reconcile = loadReconcilePending()
+
         for (round in 1..MAX_ROUNDS) {
             val file = backend.get(MANIFEST_PATH)
             if (file == null) {
-                // ① 首初始化：快照 + outbox 首片 + manifest，全部 create-only（裁决 B：
-                // 双设备并发首初始化互不清除，Conflict 者落回正常同步流）
+                // ① 首初始化：文件先行（唯一名裸 PUT），清单最后 create-only 试写
                 backend.mkdir(ROOT)
                 backend.mkdir(OPS_DIR)
                 backend.mkdir(SNAPSHOTS_DIR)
-                val snapshotName = putSnapshot(backend, pass, collectSnapshotEntities())
-                val pending = db.outboxDao().pending()
-                if (pending.isNotEmpty()) {
-                    maxPushedSeq = pushShards(backend, pass, startSeq = 0, pending)
+                if (pendingOwnSnapshot == null) {
+                    pendingOwnSnapshot = putSnapshot(backend, pass, collectSnapshotEntities())
                 }
-                val cursor = maxPushedSeq
-                val manifest = Manifest(
-                    devices = mapOf(deviceId to cursor.toLong()),
-                    opsCursor = cursor,
-                    latestSnapshot = snapshotName,
+                pushOutbox(backend, pass, newShards, packedSeqs)
+                val attempt = Manifest(
+                    shards = newShards.toList(),
+                    latestSnapshots = listOfNotNull(pendingOwnSnapshot),
+                    devices = mapOf(deviceId to clock()),
                     passCheck = passCheckOf(pass),
                 )
-                when (backend.put(MANIFEST_PATH, encrypt(pass, SyncJson.encodeToString(manifest)), SyncBackend.IF_NONE_MATCH_CREATE)) {
-                    is PutResult.Ok -> {
-                        db.withTransaction { db.outboxDao().deleteBySeqs(pending.map { it.seq }) }
-                        return SyncResult.Success
+                // ★ 先落盘义务再盲写；Ok 无法区分真创建与覆盖（负义务），Conflict 未落地（解义务）
+                persistReconcilePending(true)
+                reconcile = when (backend.put(MANIFEST_PATH, encrypt(pass, SyncJson.encodeToString(attempt)), SyncBackend.IF_NONE_MATCH_CREATE)) {
+                    is PutResult.Ok -> true
+                    is PutResult.Conflict -> {
+                        persistReconcilePending(false)
+                        false
                     }
-                    is PutResult.Conflict -> continue // 他设备先建成仓库：下一轮走正常流
                 }
+                continue // 登记（含并发被覆盖的情形）交给下一轮常规路径
             }
 
-            // ② 口令闸：manifest 能解密 + 校验值相符才继续（GCM 失败由外层映射「口令错误」）
+            // ② 门禁：旧格式明确拒绝（不拉取、不上传）；口令闸（GCM 失败由外层映射「口令错误」）
             val manifest = decodeManifest(pass, file.bytes)
+            if (manifest.repoVersion < 2) {
+                return SyncResult.Failed("仓库格式过旧，请清空云端同步目录后重新配置")
+            }
             if (manifest.passCheck != passCheckOf(pass)) return SyncResult.Failed("口令错误")
 
-            // ③ 拉取合并：水位之后的全部分片（含 list 发现的孤儿片）
-            val existingSeqs = backend.list(OPS_DIR).mapNotNull(::shardSeqOf).sorted()
-            val effectiveCursor = maxOf(manifest.opsCursor, existingSeqs.lastOrNull() ?: 0)
-            pullAndMerge(backend, pass, manifest, effectiveCursor)
+            // ③ 对账：仅负有义务时列目录（规范服务器的 Conflict 首初始化不列——见 3e 语义）
+            val orphans = if (reconcile) listUnlisted(backend, manifest) else UnlistedFiles(emptyList(), emptyList())
 
-            // ④ outbox 出队推送（无可推返回 null）
-            val pending = db.outboxDao().pending()
-            if (pending.isNotEmpty()) {
-                maxPushedSeq = maxOf(maxPushedSeq, pushShards(backend, pass, effectiveCursor, pending))
-            }
+            // ④ 拉取合并（清单 ∪ 孤儿 − 已见 − 本会话自己的新文件）
+            pullAndMerge(backend, pass, manifest, orphans, consumed, seen, newShards, pendingOwnSnapshot)
 
-            // ⑤⑦ manifest 写回：opsCursor 覆盖已知最大片号，水位=本机已消费到的片号
-            val newCursor = maxOf(effectiveCursor, maxPushedSeq)
+            // ⑤ 推送（只上传，不删 outbox）
+            pushOutbox(backend, pass, newShards, packedSeqs)
+
+            // ⑥ 清单登记：已并入本机的孤儿（本轮拉取成功或早已消费）+ 本会话新文件 + 设备注册
+            val accountedShards = orphans.shards.filter { it in consumed }
+            val accountedSnapshots = orphans.snapshots.filter { it in seen }
             val next = manifest.copy(
-                devices = manifest.devices + (deviceId to newCursor.toLong()),
-                opsCursor = newCursor,
+                shards = (manifest.shards + accountedShards + newShards).distinct(),
+                latestSnapshots = (manifest.latestSnapshots + accountedSnapshots + listOfNotNull(pendingOwnSnapshot)).distinct(),
+                devices = if (deviceId in manifest.devices) manifest.devices else manifest.devices + (deviceId to clock()),
             )
-            if (next == manifest) return SyncResult.Success // 无新片且水位未变：幂等空转
-            when (val put = backend.put(MANIFEST_PATH, encrypt(pass, SyncJson.encodeToString(next)), file.etag)) {
+            // 未能登记的孤儿 = 既不在本机已见集合、也非本会话自己刚推的文件（解密失败/读取异常）
+            val hasUnregisteredOrphans =
+                orphans.shards.any { it !in consumed && it !in newShards } ||
+                    orphans.snapshots.any { it !in seen && it != pendingOwnSnapshot }
+
+            if (next == manifest) {
+                // 读即确认：清单已含本机全部登记项，直接收尾（含压实——只读设备也能推进）
+                finalizeRegistration(packedSeqs, newShards, pendingOwnSnapshot, consumed, seen, reconcile, hasUnregisteredOrphans)
+                compactIfNeeded(backend, pass, manifest, consumed, seen)
+                return SyncResult.Success
+            }
+            when (backend.put(MANIFEST_PATH, encrypt(pass, SyncJson.encodeToString(next)), file.etag)) {
                 is PutResult.Ok -> {
-                    // ⑥ 压实：片数超限 → 快照 + 清全体已消费的旧片
-                    compactIfNeeded(backend, pass, next, put.etag, existingSeqs)
+                    finalizeRegistration(packedSeqs, newShards, pendingOwnSnapshot, consumed, seen, reconcile, hasUnregisteredOrphans)
+                    compactIfNeeded(backend, pass, next, consumed, seen)
                     return SyncResult.Success
                 }
-                is PutResult.Conflict -> continue // 412 → 回①重拉重放
+                is PutResult.Conflict -> continue // outbox 未删、分片名仍有效 → 下一轮追加登记
             }
         }
-        return SyncResult.Failed("云端冲突重试超过 3 轮")
+        return SyncResult.Failed("云端冲突重试超过 3 轮") // reconcilePending 保持现值：义务未了，下次会话继续对账
     }
 
-    // ---- ③ 拉取与合并 ----
+    // ---- ③ 目录对账 ----
 
-    /** 拉取水位之后的分片并 LWW 合并入库；新设备（未注册）先应用最新快照（快照+ops 混合回放）。 */
-    private suspend fun pullAndMerge(backend: SyncBackend, pass: CharArray, manifest: Manifest, effectiveCursor: Int) {
-        val watermark = (manifest.devices[deviceId] ?: 0L).toInt()
+    /** 列 ops/ 与 snapshots/ 目录，找出清单之外的分片与快照（仓内相对路径）。 */
+    private suspend fun listUnlisted(backend: SyncBackend, manifest: Manifest): UnlistedFiles {
+        val listedShards = manifest.shards.toSet()
+        val listedSnapshots = manifest.latestSnapshots.toSet()
+        return UnlistedFiles(
+            shards = cloudFileNames(backend, OPS_DIR).filter { it !in listedShards },
+            snapshots = cloudFileNames(backend, SNAPSHOTS_DIR).filter { it !in listedSnapshots },
+        )
+    }
+
+    /** 目录直接子项中的密文文件（滤目录条目与非 .json.enc 项）转为仓内相对路径。 */
+    private suspend fun cloudFileNames(backend: SyncBackend, dir: String): List<String> =
+        backend.list(dir)
+            .filter { it.path.endsWith(".json.enc") }
+            .map { it.path.removePrefix("$ROOT/") }
+
+    // ---- ④ 拉取与合并 ----
+
+    /**
+     * 拉取合并：待拉取 = 清单片/快照 ∪ 对账孤儿 − 本机已见集合 − 本会话自己刚推的文件
+     * （本地已是最新，回拉纯浪费）。逐片解密收集（损坏片容忍跳过），同 id 多版本升序 LWW
+     * 合并入 Room；**合并入库与已见集合记账同一事务**——解密失败的片不进成功列表，
+     * 不记入 consumedShards，下次同步重试（失败计数与放弃机制属下一任务）。
+     */
+    private suspend fun pullAndMerge(
+        backend: SyncBackend,
+        pass: CharArray,
+        manifest: Manifest,
+        orphans: UnlistedFiles,
+        consumed: MutableSet<String>,
+        seen: MutableSet<String>,
+        ownShards: List<String>,
+        ownSnapshot: String?,
+    ) {
+        val own = ownShards.toHashSet() + listOfNotNull(ownSnapshot)
+        val wantSnapshots = (manifest.latestSnapshots + orphans.snapshots).filter { it !in seen && it !in own }
+        val wantShards = (manifest.shards + orphans.shards).filter { it !in consumed && it !in own }
+        if (wantSnapshots.isEmpty() && wantShards.isEmpty()) return
+
         val collected = mutableListOf<OpEntity>()
-
-        if (deviceId !in manifest.devices && manifest.latestSnapshot != null) {
-            val snapshotFile = backend.get("$ROOT/${manifest.latestSnapshot}")
-            if (snapshotFile != null) {
-                orNull { decodeSnapshot(pass, snapshotFile.bytes) }?.let { collected += it.entities }
+        val appliedSnapshots = mutableListOf<String>()
+        val appliedShards = mutableListOf<String>()
+        for (relative in wantSnapshots) {
+            val file = backend.get("$ROOT/$relative") ?: continue
+            orNull { decodeSnapshot(pass, file.bytes) }?.let {
+                collected += it.entities
+                appliedSnapshots += relative
             }
         }
-        for (seq in watermark + 1..effectiveCursor) {
-            val shard = backend.get(opsPath(seq)) ?: continue // 已被压实清空的片：内容在快照里
-            val batch = orNull { decodeOps(pass, shard.bytes) } ?: continue // 损坏片跳过不崩（spec §5）
-            collected += batch.entities
+        for (relative in wantShards) {
+            val file = backend.get("$ROOT/$relative") ?: continue
+            orNull { decodeOps(pass, file.bytes) }?.let {
+                collected += it.entities
+                appliedShards += relative
+            }
         }
-        if (collected.isEmpty()) return
 
         db.withTransaction {
             collected.filter { it.table == TABLE_ACCOUNT }.mergeInto(
@@ -388,6 +501,14 @@ class SyncEngine(
                 decode = ::currencyFromJson,
                 write = { db.currencyDao().upsertAll(listOf(it)) },
             )
+            if (appliedShards.isNotEmpty()) {
+                consumed += appliedShards
+                persistConsumedShards(consumed)
+            }
+            if (appliedSnapshots.isNotEmpty()) {
+                seen += appliedSnapshots
+                persistSeenSnapshots(seen)
+            }
         }
     }
 
@@ -415,7 +536,7 @@ class SyncEngine(
         }
     }
 
-    // ---- ④ outbox 出队推送 ----
+    // ---- ⑤ outbox 出队推送 ----
 
     /** outbox 去重读出（只存 id 不存载荷）→ 当前行全量转 OpEntity；行已物理删则丢弃该条。 */
     private suspend fun currentOp(entry: OutboxEntity): OpEntity? = when (entry.entityType) {
@@ -427,73 +548,178 @@ class SyncEngine(
     }
 
     /**
-     * 推送 outbox：按 seq 升序读出 → (entityType, recordId) 去重取当前行 → ≤500 条/片
-     * create-only PUT（片号被占递增重试）→ 全部成功后**同一事务**删 outbox 行。
+     * 推送 outbox：读 [OutboxEntity] 中未打包（seq ∉ [packedSeqs]，之前轮次已打包的不重传）
+     * 的行 → 按 (entityType, recordId) 去重取当前行 → ≤500 条/片**唯一名裸 PUT**。
      *
-     * @return 最后占用的片号；net 效果至少一次推送（PUT 成功而删行失败时下轮重推，LWW 幂等）
+     * **不在此处删除 outbox**（删除时机在登记成功的 finalize 事务）；任一片 PUT 抛异常向上
+     * 传播（整轮失败，outbox 未删，数据不丢）。行已物理删（[currentOp] 为 null）无物可推，
+     * 计入 packedSeqs 随登记一并清理，防死行泄漏。
      */
-    private suspend fun pushShards(backend: SyncBackend, pass: CharArray, startSeq: Int, pending: List<OutboxEntity>): Int {
-        val ops = LinkedHashMap<String, OpEntity>()
+    private suspend fun pushOutbox(
+        backend: SyncBackend,
+        pass: CharArray,
+        newShards: MutableList<String>,
+        packedSeqs: MutableSet<Long>,
+    ) {
+        val pending = db.outboxDao().pending().filter { it.seq !in packedSeqs }
+        if (pending.isEmpty()) return
+
+        val rows = LinkedHashMap<String, MutableList<OutboxEntity>>()
+        val currentOps = HashMap<String, OpEntity>()
         for (entry in pending.sortedBy { it.seq }) {
-            currentOp(entry)?.let { ops["${entry.entityType}/${entry.recordId}"] = it }
-        }
-        var seq = startSeq
-        if (ops.isNotEmpty()) {
-            for (chunk in ops.values.chunked(SHARD_MAX_ENTITIES)) {
-                seq = putNextFreeShard(backend, pass, seq, chunk)
+            val op = currentOp(entry)
+            if (op == null) {
+                packedSeqs += entry.seq
+                continue
             }
+            val key = "${entry.entityType}/${entry.recordId}"
+            rows.getOrPut(key) { mutableListOf() } += entry
+            currentOps[key] = op // 同键后写覆盖先写：去重取当前行（沿用 v0.3 语义）
         }
-        db.withTransaction { db.outboxDao().deleteBySeqs(pending.map { it.seq }) }
-        return seq
+        val dev8 = deviceId.take(8)
+        for (chunk in rows.entries.chunked(SHARD_MAX_ENTITIES)) {
+            val seq = allocatePushSeq()
+            val relative = shardRelativePath(seq, dev8, randomSuffix4())
+            val batch = OpBatch(seq.toInt(), deviceId, chunk.map { currentOps.getValue(it.key) })
+            backend.put("$ROOT/$relative", encrypt(pass, SyncJson.encodeToString(batch)), null)
+            newShards += relative
+            packedSeqs += chunk.flatMap { it.value.map { e -> e.seq } }
+        }
     }
 
-    /** 从 [fromSeq]+1 起寻找空闲片号写入（create-only；被占=并发或孤儿片，递增重试）。 */
-    private suspend fun putNextFreeShard(backend: SyncBackend, pass: CharArray, fromSeq: Int, entities: List<OpEntity>): Int {
-        var seq = fromSeq
-        repeat(SHARD_SLOT_RETRIES) {
-            seq++
-            val bytes = encrypt(pass, SyncJson.encodeToString(OpBatch(seq, deviceId, entities)))
-            when (backend.put(opsPath(seq), bytes, SyncBackend.IF_NONE_MATCH_CREATE)) {
-                is PutResult.Ok -> return seq
-                is PutResult.Conflict -> Unit
-            }
-        }
-        throw IllegalStateException("ops shard slot exhausted beyond seq $fromSeq")
-    }
-
-    // ---- ⑥ 压实 ----
+    // ---- ⑦ finalize：登记成功后的收尾 ----
 
     /**
-     * 片数 > 10 时压实：上传全量快照 → manifest 指向新快照（If-Match）→ 清旧片。
-     *
-     * 清片门槛：seq ≤ (opsCursor - 10) 且 ≤ **全体已注册设备的最小水位**——保证任何已注册
-     * 设备都不会再拉被清的片；未注册的新设备由 manifest.latestSnapshot 先行快照兜底。
-     * 清片实现为覆写空批次（SyncBackend 无 delete 原语）：清后的片解密为 0 实体，消费即无操作。
-     *
-     * 已知窄窗（记录在案）：新设备若恰在「读到旧 manifest」与「拉片」之间撞上首次压实清片，
-     * 可能错过被清内容——需要新设备同步与首次压实严格并发才会发生，家庭共享上线前一并重审。
+     * 登记收尾（读即确认与 CAS 成功共用）：同一事务内删 outbox 已打包行、把新片并入
+     * consumedShards、快照并入 seenSnapshots、按「是否仍有未能登记的孤儿」落盘或解除
+     * 对账义务。会话随即以 Success 结束，会话级集合就地清空（[pendingOwnSnapshot] 为局部
+     * 只读传参，不在此清）。
      */
-    private suspend fun compactIfNeeded(backend: SyncBackend, pass: CharArray, current: Manifest, etag: String, existingSeqs: List<Int>) {
-        try {
-            if (existingSeqs.size <= KEEP_SHARDS) return
-            val minWatermark = current.devices.values.minOrNull() ?: return
-            val clearable = existingSeqs.filter { it <= current.opsCursor - KEEP_SHARDS && it <= minWatermark }
-            if (clearable.isEmpty()) return
+    private suspend fun finalizeRegistration(
+        packedSeqs: MutableSet<Long>,
+        newShards: MutableList<String>,
+        pendingOwnSnapshot: String?,
+        consumed: MutableSet<String>,
+        seen: MutableSet<String>,
+        reconcile: Boolean,
+        hasUnregisteredOrphans: Boolean,
+    ) {
+        db.withTransaction {
+            if (packedSeqs.isNotEmpty()) db.outboxDao().deleteBySeqs(packedSeqs.toList())
+            if (newShards.isNotEmpty()) {
+                consumed += newShards
+                persistConsumedShards(consumed)
+            }
+            if (pendingOwnSnapshot != null && pendingOwnSnapshot !in seen) {
+                seen += pendingOwnSnapshot
+                persistSeenSnapshots(seen)
+            }
+            persistReconcilePending(reconcile && hasUnregisteredOrphans)
+        }
+        packedSeqs.clear()
+        newShards.clear()
+    }
 
-            val snapshotName = putSnapshot(backend, pass, collectSnapshotEntities())
-            val next = current.copy(latestSnapshot = snapshotName)
-            when (backend.put(MANIFEST_PATH, encrypt(pass, SyncJson.encodeToString(next)), etag)) {
-                is PutResult.Ok -> clearable.forEach { seq ->
-                    // manifest 先行（读新 manifest 的新设备走快照），随后才清片，最小化窄窗
-                    backend.put(opsPath(seq), encrypt(pass, SyncJson.encodeToString(OpBatch(seq, deviceId, emptyList()))), null)
+    // ---- ⑧ 压实 ----
+
+    /**
+     * 压实（尽力而为，独立「读-判定-写」周期，≤2 次尝试）。
+     *
+     * **etag 必须来自压实自己的 GET，不得沿用主流程写回返回的 `PutResult.Ok.etag`**：
+     * [org.zero.wumi.sync.backend.WebDavBackend] 在服务端不回 ETag 头时返回占位符
+     * `local-<毫秒时间戳>`，而坚果云实测 PUT 不回 ETag——沿用主流程 etag 的紧接第二次
+     * If-Match 在坚果云上必然 412、每轮放弃，压实从未生效（v0.3 真机实证）；GET 的 ETag
+     * 则总是真实的。判定与改写都基于**重读到的清单**而非主流程手里的 next：两条前置
+     * （片数超限、清单分片全部已在本机 consumedShards）在重读后重新检查——期间他设备
+     * 登记了本机尚未消费的新分片则前置不成立，本轮放弃（防止把拉不到的数据从同步线上抹掉）。
+     *
+     * [known] 为主流程刚解码的清单，仅作快速路径：片数远未达阈值时免去一次 GET+解密
+     * （每次解密都是 210k 迭代的 PBKDF2）；真正超阈值后仍走完整的重读周期。
+     *
+     * 成功后本地 consumedShards 清空、seenSnapshots 重置为新快照（新快照即本机全量，
+     * 无需再拉）；其他设备看到清单变化拉新快照，旧已见记录因不在新清单里自然失效。
+     * Conflict 重读再试（快照名唯一，上一张成无害孤儿）；**不删除云端旧分片与旧快照**：
+     * 不在清单里即不会被拉取，属云端垃圾，清理留待 v1.0 的 delete 原语。
+     */
+    private suspend fun compactIfNeeded(
+        backend: SyncBackend,
+        pass: CharArray,
+        known: Manifest,
+        consumed: MutableSet<String>,
+        seen: MutableSet<String>,
+    ) {
+        try {
+            if (known.shards.size <= KEEP_SHARDS) return // 快速路径：会话内已见清单远未达阈值
+            repeat(COMPACT_ATTEMPTS) {
+                val file = backend.get(MANIFEST_PATH) ?: return
+                val manifest = decodeManifest(pass, file.bytes)
+                if (manifest.shards.size <= KEEP_SHARDS) return
+                if (!consumed.containsAll(manifest.shards)) return
+                val newSnap = putSnapshot(backend, pass, collectSnapshotEntities())
+                val next = manifest.copy(shards = emptyList(), latestSnapshots = listOf(newSnap))
+                when (backend.put(MANIFEST_PATH, encrypt(pass, SyncJson.encodeToString(next)), file.etag)) {
+                    is PutResult.Ok -> {
+                        consumed.clear()
+                        seen.clear()
+                        seen += newSnap
+                        persistConsumedShards(consumed)
+                        persistSeenSnapshots(seen)
+                        return
+                    }
+                    is PutResult.Conflict -> Unit
                 }
-                is PutResult.Conflict -> Unit // 他设备抢先更新：本轮放弃压实（快照成无害孤儿），下轮重试
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
             // 压实是尽力而为：任何失败不影响本次同步已交付的数据正确性
         }
+    }
+
+    // ---- 本机进度态读写（settings 装配时持久，否则驻内存退化） ----
+
+    /** 已消费分片集合：settings 读库（损坏值视同空集，代价只是全量重拉）；未装配用内存镜像。 */
+    private suspend fun loadConsumedShards(): Set<String> =
+        settings?.get(KEY_CONSUMED_SHARDS)?.let { runCatching { SyncJson.decodeFromString<List<String>>(it) }.getOrNull()?.toSet() }
+            ?: memConsumedShards
+
+    private suspend fun persistConsumedShards(value: Set<String>) {
+        if (settings != null) {
+            settings.put(SettingEntity(KEY_CONSUMED_SHARDS, SyncJson.encodeToString(value.sorted())))
+        } else {
+            memConsumedShards = value
+        }
+    }
+
+    /** 已应用快照集合：同 [loadConsumedShards] 的退化口径。 */
+    private suspend fun loadSeenSnapshots(): Set<String> =
+        settings?.get(KEY_SEEN_SNAPSHOTS)?.let { runCatching { SyncJson.decodeFromString<List<String>>(it) }.getOrNull()?.toSet() }
+            ?: memSeenSnapshots
+
+    private suspend fun persistSeenSnapshots(value: Set<String>) {
+        if (settings != null) {
+            settings.put(SettingEntity(KEY_SEEN_SNAPSHOTS, SyncJson.encodeToString(value.sorted())))
+        } else {
+            memSeenSnapshots = value
+        }
+    }
+
+    /** 分片计数分配：读当前值（settings 或内存镜像）+ 1 并立即写回，返回新值（每片一次）。 */
+    private suspend fun allocatePushSeq(): Long {
+        val next = (settings?.get(KEY_PUSH_SEQ)?.toLongOrNull() ?: memPushSeq) + 1
+        if (settings != null) {
+            settings.put(SettingEntity(KEY_PUSH_SEQ, next.toString()))
+        } else {
+            memPushSeq = next
+        }
+        return next
+    }
+
+    /** 对账义务：settings 读库；未装配时不持久化（退化形态下义务仅会话内有效）。 */
+    private suspend fun loadReconcilePending(): Boolean = settings?.get(KEY_RECONCILE_PENDING) == "true"
+
+    private suspend fun persistReconcilePending(value: Boolean) {
+        settings?.put(SettingEntity(KEY_RECONCILE_PENDING, value.toString()))
     }
 
     // ---- 快照与工具 ----
@@ -505,18 +731,13 @@ class SyncEngine(
             db.transactionDao().allForBackup().map { OpEntity(TABLE_TRANSACTION, it.id, transactionToJson(it)) } +
             db.currencyDao().allForBackup().map { OpEntity(TABLE_CURRENCY, it.code, currencyToJson(it)) }
 
-    /** 上传快照（create-only，文件名含时钟戳防覆盖）；返回仓内相对路径（manifest.latestSnapshot 值）。 */
+    /**
+     * 上传快照（唯一名裸 PUT，无覆盖风险故无重试）；返回仓内相对路径（manifest.latestSnapshots 值）。
+     */
     private suspend fun putSnapshot(backend: SyncBackend, pass: CharArray, entities: List<OpEntity>): String {
-        var attempt = 0
-        while (true) {
-            val stamp = if (attempt == 0) "${clock()}" else "${clock()}-$attempt"
-            val relative = "$SNAPSHOTS_DIR_RELATIVE/snap-$stamp.json.enc"
-            val bytes = encrypt(pass, SyncJson.encodeToString(Snapshot(entities)))
-            when (backend.put("$ROOT/$relative", bytes, SyncBackend.IF_NONE_MATCH_CREATE)) {
-                is PutResult.Ok -> return relative
-                is PutResult.Conflict -> attempt++ // 同毫秒撞名：换名重试
-            }
-        }
+        val relative = snapshotRelativePath(clock(), deviceId.take(8), randomSuffix4())
+        backend.put("$ROOT/$relative", encrypt(pass, SyncJson.encodeToString(Snapshot(entities))), null)
+        return relative
     }
 
     private fun decodeManifest(pass: CharArray, bytes: ByteArray): Manifest =
@@ -540,9 +761,6 @@ class SyncEngine(
      */
     private fun passCheckOf(pass: CharArray): String =
         Base64.getEncoder().encodeToString(CryptoEngine.passCheckValue(pass, PASS_CHECK_SALT))
-
-    private fun shardSeqOf(file: RemoteFile): Int? =
-        file.path.removePrefix("$OPS_DIR/").removeSuffix(".json.enc").toIntOrNull()
 
     private fun JsonObject.updatedAtOf(): Long = getValue("updatedAt").jsonPrimitive.long
 
@@ -590,7 +808,10 @@ class SyncEngine(
 
         const val SNAPSHOTS_DIR = "$ROOT/snapshots"
 
-        /** 快照在 manifest 中记录的仓内相对路径前缀（latestSnapshot 字段值）。 */
+        /** 分片在清单中记录的仓内相对路径前缀。 */
+        private const val OPS_DIR_RELATIVE = "ops"
+
+        /** 快照在清单中记录的仓内相对路径前缀。 */
         private const val SNAPSHOTS_DIR_RELATIVE = "snapshots"
 
         /** 表名（与 outbox.entityType / OpEntity.table 同域）。 */
@@ -608,13 +829,30 @@ class SyncEngine(
         /** 压实保留的最近片数。 */
         private const val KEEP_SHARDS = 10
 
-        /** 片号占用的递增重试上限（create-only 冲突=并发或孤儿片）。 */
-        private const val SHARD_SLOT_RETRIES = 64
+        /** 压实独立读-写周期的尝试次数（Conflict 重读后再试一次）。 */
+        private const val COMPACT_ATTEMPTS = 2
 
         /** manifest 口令校验值的固定派生盐（跨设备确定性；与 KEK 盐不同源）。 */
         private val PASS_CHECK_SALT = "wumi-manifest-passcheck-v1".toByteArray(Charsets.UTF_8)
 
-        /** ops 片文件名：`ops/%04d.json.enc`（spec §3.1）。 */
-        fun opsPath(seq: Int): String = "$OPS_DIR/" + seq.toString().padStart(4, '0') + ".json.enc"
+        /** 片名随机后缀源（[randomSuffix4]）：恢复旧备份导致计数回退时兜底唯一性。 */
+        private val shardRandom = SecureRandom()
+
+        /**
+         * 分片仓内相对路径（纯函数，便于测试）：`ops/%04d-<dev8>-<rand4>.json.enc`。
+         *
+         * 三段唯一性：`%04d` 本机递增计数、`dev8` 设备前缀（deviceId 前 8 位）、`rand4` 随机
+         * 后缀——**随机后缀是必需的**：恢复旧备份会让计数回退，仅靠「设备 + 计数」会与自己的
+         * 旧分片同名并覆盖它（覆盖型服务器上无哨兵可挡）。
+         */
+        fun shardRelativePath(seq: Long, dev8: String, rand4: String): String =
+            "$OPS_DIR_RELATIVE/" + seq.toString().padStart(4, '0') + "-$dev8-$rand4.json.enc"
+
+        /** 快照仓内相对路径（纯函数，便于测试）：`snapshots/snap-<millis>-<dev8>-<rand4>.json.enc`。 */
+        fun snapshotRelativePath(millis: Long, dev8: String, rand4: String): String =
+            "$SNAPSHOTS_DIR_RELATIVE/snap-$millis-$dev8-$rand4.json.enc"
+
+        /** 4 位小写十六进制随机后缀（SecureRandom；Locale.ROOT 防本地化数字形变）。 */
+        fun randomSuffix4(): String = String.format(Locale.ROOT, "%04x", shardRandom.nextInt(0x10000))
     }
 }

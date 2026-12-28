@@ -33,6 +33,10 @@ import org.zero.wumi.di.KEY_SYNC_USER
 import org.zero.wumi.sync.backend.Fault
 import org.zero.wumi.sync.backend.InMemoryWebDav
 import org.zero.wumi.sync.crypto.PassStore
+import org.zero.wumi.sync.engine.KEY_CONSUMED_SHARDS
+import org.zero.wumi.sync.engine.KEY_PUSH_SEQ
+import org.zero.wumi.sync.engine.KEY_RECONCILE_PENDING
+import org.zero.wumi.sync.engine.KEY_SEEN_SNAPSHOTS
 import org.zero.wumi.sync.engine.SyncEngine
 
 /**
@@ -154,12 +158,21 @@ class SyncViewModelTest {
         vm.saveAndTest().join()
         assertEquals("连接成功", nextMessage()) // 先消费保存时的提示，避免断言吃到旧消息
         db.settingDao().put(SettingEntity(KEY_LAST_SYNC_AT, "123"))
+        // 本机进度态四键（v0.4）：断开时一并清除（重连同一仓库会全量重拉对齐，进度留着只会误导）
+        db.settingDao().put(SettingEntity(KEY_CONSUMED_SHARDS, """["ops/0001-a-1234.json.enc"]"""))
+        db.settingDao().put(SettingEntity(KEY_SEEN_SNAPSHOTS, """["snapshots/snap-1-a-1234.json.enc"]"""))
+        db.settingDao().put(SettingEntity(KEY_PUSH_SEQ, "3"))
+        db.settingDao().put(SettingEntity(KEY_RECONCILE_PENDING, "true"))
 
         vm.disconnect().join()
         assertNull(db.settingDao().get(KEY_SYNC_URL))
         assertNull(db.settingDao().get(KEY_SYNC_USER))
         assertNull(db.settingDao().get(KEY_SYNC_DAV_PASS))
         assertNull(db.settingDao().get(KEY_LAST_SYNC_AT))
+        assertNull(db.settingDao().get(KEY_CONSUMED_SHARDS))
+        assertNull(db.settingDao().get(KEY_SEEN_SNAPSHOTS))
+        assertNull(db.settingDao().get(KEY_PUSH_SEQ))
+        assertNull(db.settingDao().get(KEY_RECONCILE_PENDING))
         assertNull(passStore.pass)
         assertFalse(vm.syncConfig.value.passStored)
         assertFalse(vm.status.value.configured)
