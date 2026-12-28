@@ -16,7 +16,6 @@ import org.zero.wumi.data.local.dao.CurrencyDao
 import org.zero.wumi.data.local.dao.OutboxDao
 import org.zero.wumi.data.local.dao.SettingDao
 import org.zero.wumi.data.local.dao.TransactionDao
-import org.zero.wumi.data.local.entity.SettingEntity
 import java.util.UUID
 import javax.inject.Singleton
 
