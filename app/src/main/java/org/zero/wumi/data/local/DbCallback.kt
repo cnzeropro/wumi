@@ -91,10 +91,15 @@ class WumiDbCallback(private val deviceId: String) : RoomDatabase.Callback() {
      * 存量重映射（幂等启动修复，v0.4 spec §2）：对每个种子定义，查同 (type, name)（分类）
      * 或同 code（币种）且 id ≠ 确定性 id、deletedAt IS NULL 的存量错配行，逐条收敛：
      *
-     * - 分类：交易 `categoryId` 改挂确定性行（身份修正而非编辑，不改 updatedAt，升序回放
-     *   顺序不变）→ `INSERT OR REPLACE` 确定性行（非 id 字段继承旧行，createdAt 等历史
-     *   事实不篡改）→ 旧行软删墓碑（updatedAt = now，使墓碑在 LWW 中胜出并传播压制对端
-     *   旧行）→ outbox 入队两条（旧行墓碑 + 确定性行 upsert）。
+     * - 分类：错配行按 `ORDER BY updatedAt DESC` 逐条处理（多行双套脏数据时以最新行为
+     *   继承源，收敛结果不依赖 SQLite 返回顺序，跨设备确定）。每行：交易 `categoryId`
+     *   改挂确定性行（身份修正而非编辑，不改 updatedAt，升序回放顺序不变），且被改挂的
+     *   交易逐条入 outbox——错峰升级时对端交易副本靠它跟随，否则将永久悬空在已被墓碑的
+     *   旧分类 id 上（对端修复查询带 deletedAt IS NULL，命中不了已死行）→ 确定性行不
+     *   存活（缺失或已软删）时 `INSERT OR REPLACE` 补齐（非 id 字段继承继承源行，
+     *   createdAt 等历史事实不篡改），存活时跳过内容写入（不回滚用户在确定性行上的
+     *   较新编辑）→ 旧行软删墓碑（updatedAt = now，使墓碑在 LWW 中胜出并传播压制对端
+     *   旧行）。outbox 入队：每旧行一条墓碑、确定性行 upsert 一条、每被改挂交易一条。
      * - 币种：主键即 code，错配行与确定性行同位——`INSERT OR REPLACE` 原位换 id 字段，
      *   其余字段继承旧行当前值（rateToBase/rateUpdatedAt 不动，避免覆盖用户手改的汇率），
      *   无交易引用，outbox 入队一条 upsert。
@@ -106,22 +111,25 @@ class WumiDbCallback(private val deviceId: String) : RoomDatabase.Callback() {
     private fun remapLegacySeeds(db: SupportSQLiteDatabase, now: Long) {
         db.beginTransaction()
         try {
-            // 分类错配：同 (type, name) 且 id ≠ 确定性 id 的活行（可能多条——双套脏数据）
+            // 分类错配：同 (type, name) 且 id ≠ 确定性 id 的活行（可能多条——双套脏数据）；
+            // ORDER BY updatedAt DESC 使继承源固定为最新行，多行收敛结果跨设备确定
             DefaultSeed.categories(now, deviceId).forEach { seed ->
                 db.query(
                     "SELECT id, parentId, emoji, sortOrder, archivedAt, createdAt, updatedAt, deviceId " +
-                        "FROM categories WHERE type = ? AND name = ? AND id != ? AND deletedAt IS NULL",
+                        "FROM categories WHERE type = ? AND name = ? AND id != ? AND deletedAt IS NULL " +
+                        "ORDER BY updatedAt DESC",
                     arrayOf(seed.type, seed.name, seed.id),
                 ).use { c ->
-                    while (c.moveToNext()) {
-                        val oldId = c.getString(0)
-                        // ① 交易引用重映射：categoryId 改挂确定性行，updatedAt 显式保持原值
-                        db.execSQL(
-                            "UPDATE transactions SET categoryId = ?, updatedAt = updatedAt " +
-                                "WHERE categoryId = ? AND deletedAt IS NULL",
-                            arrayOf(seed.id, oldId),
-                        )
-                        // ② 确定性行补齐：非 id 字段继承旧行（列序与 categories 表结构严格一致）
+                    if (!c.moveToFirst()) return@use
+                    // 确定性行存活判定：存活则跳过内容写入——错配行旧内容不得回滚用户在
+                    // 确定性行上的较新编辑（emoji、排序等）；仅缺失或已软删时才写
+                    val detAlive = db.query(
+                        "SELECT deletedAt FROM categories WHERE id = ?",
+                        arrayOf(seed.id),
+                    ).use { d -> d.moveToFirst() && d.isNull(0) }
+                    if (!detAlive) {
+                        // 确定性行补齐/复活：非 id 字段继承继承源行（游标首行 = updatedAt 最新，
+                        // 列序与 categories 表结构严格一致）
                         db.execSQL(
                             "INSERT OR REPLACE INTO categories VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                             arrayOf(
@@ -130,21 +138,45 @@ class WumiDbCallback(private val deviceId: String) : RoomDatabase.Callback() {
                                 c.getLong(5), c.getLong(6), null, c.getString(7),
                             ),
                         )
-                        // ③ 旧行软删墓碑（updatedAt = now：墓碑比旧行内容新，LWW 传播压制对端）
+                    }
+                    // 确定性行 upsert 入队恰一次：内容或已补齐、或保持存活现状，均作为对端收敛基准
+                    db.execSQL(
+                        "INSERT INTO outbox (entityType, recordId, queuedAt) VALUES (?,?,?)",
+                        arrayOf("category", seed.id, now),
+                    )
+                    do {
+                        val oldId = c.getString(0)
+                        // 交易引用重映射：先收集将被改挂的交易 id（categoryId 改挂确定性行，
+                        // updatedAt 显式保持原值——身份修正非编辑）
+                        val txIds = buildList {
+                            db.query(
+                                "SELECT id FROM transactions WHERE categoryId = ? AND deletedAt IS NULL",
+                                arrayOf(oldId),
+                            ).use { t -> while (t.moveToNext()) add(t.getString(0)) }
+                        }
+                        db.execSQL(
+                            "UPDATE transactions SET categoryId = ?, updatedAt = updatedAt " +
+                                "WHERE categoryId = ? AND deletedAt IS NULL",
+                            arrayOf(seed.id, oldId),
+                        )
+                        // 被改挂交易逐条入 outbox（与本事务业务写同事务）：updatedAt 不变，
+                        // 升序回放顺序不受影响，对端靠此条目跟随引用
+                        txIds.forEach { txId ->
+                            db.execSQL(
+                                "INSERT INTO outbox (entityType, recordId, queuedAt) VALUES (?,?,?)",
+                                arrayOf("transaction", txId, now),
+                            )
+                        }
+                        // 旧行软删墓碑（updatedAt = now：墓碑比旧行内容新，LWW 传播压制对端）
                         db.execSQL(
                             "UPDATE categories SET deletedAt = ?, updatedAt = ? WHERE id = ?",
                             arrayOf(now, now, oldId),
                         )
-                        // ④ outbox 两条（旧行墓碑 + 确定性行 upsert），与本事务业务写同事务
                         db.execSQL(
                             "INSERT INTO outbox (entityType, recordId, queuedAt) VALUES (?,?,?)",
                             arrayOf("category", oldId, now),
                         )
-                        db.execSQL(
-                            "INSERT INTO outbox (entityType, recordId, queuedAt) VALUES (?,?,?)",
-                            arrayOf("category", seed.id, now),
-                        )
-                    }
+                    } while (c.moveToNext())
                 }
             }
             // 币种错配：主键即 code，原位 REPLACE 换确定性 id；汇率/时间戳继承旧行当前值

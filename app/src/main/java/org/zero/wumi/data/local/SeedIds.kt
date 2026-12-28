@@ -10,7 +10,7 @@ import java.security.MessageDigest
  * 派生函数 `sha256("wumi-seed-v1:" + <身份>)` 对所有设备确定，身份只取定义本身
  * （分类 = (type, name)，币种 = ISO code），与设备/时间无关。
  *
- * 形态为 `seed-` + 32 hex（41 字符）：Room TEXT 主键无形态约束，不取 UUID 形态；
+ * 形态为 `seed-` + 32 hex（37 字符）：Room TEXT 主键无形态约束，不取 UUID 形态；
  * `seed-` 前缀同时充当「确定性种子 id」的判定标记（[isSeedId]）。
  */
 object SeedIds {
