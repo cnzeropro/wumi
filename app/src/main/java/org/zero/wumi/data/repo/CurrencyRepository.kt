@@ -17,6 +17,7 @@ import org.zero.wumi.data.local.entity.CurrencyEntity
 import org.zero.wumi.data.local.entity.OutboxEntity
 import org.zero.wumi.data.local.entity.SettingEntity
 import org.zero.wumi.di.DeviceId
+import org.zero.wumi.time.NowProvider
 
 /**
  * 币种仓库（v0.2 多币种）。同步基因铁律：每次汇率写入（手改与拉取）都与
@@ -32,6 +33,8 @@ class CurrencyRepository(
     private val settingDao: SettingDao,
     @DeviceId private val deviceId: String,
     private val fetch: (Set<String>) -> Result<Map<String, String>> = FxRateFetcher::fetch,
+    /** 同步基因时间戳源（对时偏移，v0.4）；默认实例偏移 0，行为同 System.currentTimeMillis()（测试直构造兼容）。 */
+    private val nowProvider: NowProvider = NowProvider(),
 ) {
     fun observeAll(): Flow<List<CurrencyEntity>> = dao.observeAll()
 
@@ -40,14 +43,14 @@ class CurrencyRepository(
     /** 表空则写入 [DefaultFx] 种子；生产路径由 WumiDbCallback 承担，此处供测试与降级兜底（种子不入 outbox）。 */
     suspend fun seedIfEmpty() {
         if (dao.observeAll().first().isNotEmpty()) return
-        dao.upsertAll(DefaultFx.defs(System.currentTimeMillis(), deviceId))
+        dao.upsertAll(DefaultFx.defs(nowProvider.now(), deviceId))
     }
 
     /** 手改汇率：rate 须为 BigDecimal 合法且在 0 ~ 100000 之间（上界防换算溢出，与 UI 口径一致）；命中 ≥1 行才与 outbox 同事务入队并返回 true，币种不存在（0 行）返回 false。 */
     suspend fun updateRate(code: String, rate: String): Boolean {
         val d = runCatching { BigDecimal(rate) }.getOrNull() ?: return false
         if (d <= BigDecimal.ZERO || d > BigDecimal("100000")) return false
-        val now = System.currentTimeMillis()
+        val now = nowProvider.now()
         val rows = db.withTransaction {
             val n = dao.updateRate(code, d.stripTrailingZeros().toPlainString(), now)
             if (n > 0) outboxDao.enqueue(OutboxEntity(entityType = "currency", recordId = code, queuedAt = now))
@@ -60,7 +63,7 @@ class CurrencyRepository(
     suspend fun refreshAll(): Result<Int> = withContext(Dispatchers.IO) {
         // fetch 为阻塞 IO（HttpURLConnection），整体切 IO 调度器，避免调用方在 Main 卡 UI
         fetch(allCodes()).mapCatching { rates ->
-            val now = System.currentTimeMillis()
+            val now = nowProvider.now()
             db.withTransaction {
                 var updated = 0
                 rates.forEach { (code, r) ->

@@ -6,6 +6,7 @@ import org.zero.wumi.data.local.entity.AccountEntity
 import org.zero.wumi.data.local.entity.OutboxEntity
 import org.zero.wumi.di.DeviceId
 import org.zero.wumi.sync.engine.SyncEngine
+import org.zero.wumi.time.NowProvider
 import org.zero.wumi.util.uuid7
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -17,6 +18,8 @@ class AccountRepository @Inject constructor(
     @DeviceId private val deviceId: String,
     /** 写入尾部触发 30s 防抖同步；可空默认仅为兼容旧测试直构造（生产由 Hilt 注入引擎单例）。 */
     private val syncEngine: SyncEngine? = null,
+    /** 同步基因时间戳源（对时偏移，v0.4）；默认实例偏移 0，行为同 System.currentTimeMillis()（测试直构造兼容）。 */
+    private val nowProvider: NowProvider = NowProvider(),
 ) {
     fun observeAll() = db.accountDao().observeAll()
 
@@ -32,7 +35,7 @@ class AccountRepository @Inject constructor(
         billingDay: Int? = null,
         includeInNet: Boolean = true,
     ) {
-        val now = System.currentTimeMillis()
+        val now = nowProvider.now()
         db.withTransaction {
             val old = id?.let { db.accountDao().getById(it) }
             val e = (old ?: AccountEntity(uuid7(now), name, emoji, currency, initialBalanceMinor, type, creditLimitMinor, billingDay, includeInNet, 0, null, now, now, null, deviceId))
@@ -48,7 +51,7 @@ class AccountRepository @Inject constructor(
      * 无交易→软删除（写墓碑）。入队 outbox 同事务。返回实际操作："archived" / "deleted"。
      */
     suspend fun archiveOrDelete(id: String): String {
-        val now = System.currentTimeMillis()
+        val now = nowProvider.now()
         var archived = false
         db.withTransaction {
             // 计数与写入同事务，避免检查-执行间隙被并发写入穿透

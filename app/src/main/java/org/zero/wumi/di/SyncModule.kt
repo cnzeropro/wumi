@@ -16,6 +16,7 @@ import org.zero.wumi.sync.backend.WebDavBackend
 import org.zero.wumi.sync.crypto.AndroidPassStore
 import org.zero.wumi.sync.crypto.PassStore
 import org.zero.wumi.sync.engine.SyncEngine
+import org.zero.wumi.time.NowProvider
 import javax.inject.Singleton
 
 /** settings 键：WebDAV 服务器地址（如 `https://dav.jianguoyun.com/dav`）。 */
@@ -65,6 +66,15 @@ object SyncModule {
     fun baseClient(): OkHttpClient = WebDavBackend.defaultBaseClient()
 
     /**
+     * 应用统一时间源（进程级单例，v0.4）：各仓库的同步基因时间戳经其对时——偏移由引擎
+     * 会话结束处从 WebDAV `Date` 头采样写入并持久化 settings。构造参数可空导致 Dagger
+     * 无法决定注入语义，故此处 @Provides（类上无 @Inject）。
+     */
+    @Provides
+    @Singleton
+    fun nowProvider(settingDao: SettingDao): NowProvider = NowProvider(settingDao)
+
+    /**
      * 同步引擎（单例，**不绑定后端**）：WebDAV 后端由引擎的后端工厂在每次
      * sync/testConnection 时按 settings **现场构造**（T8 审查 Important 2 修复——原先的
      * `@Singleton` backend 在进程启动时冻结 settings 快照，设置页保存新配置后旧凭据
@@ -85,6 +95,7 @@ object SyncModule {
         settingDao: SettingDao,
         @ApplicationScope scope: CoroutineScope,
         baseClient: OkHttpClient,
+        nowProvider: NowProvider,
     ): SyncEngine = SyncEngine(
         db,
         backendFactory = {
@@ -99,5 +110,6 @@ object SyncModule {
         deviceId = deviceId,
         scope = scope,
         settings = settingDao,
+        nowProvider = nowProvider,
     )
 }

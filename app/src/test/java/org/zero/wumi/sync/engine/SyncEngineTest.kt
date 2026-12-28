@@ -3,6 +3,7 @@ package org.zero.wumi.sync.engine
 import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import kotlin.math.abs
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -26,6 +27,7 @@ import org.zero.wumi.sync.crypto.CryptoEngine
 import org.zero.wumi.sync.crypto.PassStore
 import org.zero.wumi.sync.engine.SyncEngine.Companion.MANIFEST_PATH
 import org.zero.wumi.sync.engine.SyncEngine.Companion.opsPath
+import org.zero.wumi.time.NowProvider
 import org.zero.wumi.util.uuid7
 
 /**
@@ -224,6 +226,22 @@ class SyncEngineTest {
         } finally {
             dbC.close()
         }
+    }
+
+    // ---- ⑤ 对时采样（v0.4 Task 4）：会话结束把后端服务器时间样本写入 NowProvider ----
+
+    @Test
+    fun sync_samples_server_time_into_now_provider() = runTest {
+        val nowProvider = NowProvider()
+        backend.serverTimeMs = System.currentTimeMillis() + 120_000
+
+        assertEquals(
+            SyncEngine.SyncResult.Success,
+            SyncEngine(db, { backend }, passStore, "dev-a", nowProvider = nowProvider).sync(),
+        )
+
+        // offset = serverTimeMs − 采样时刻 ≈ +120s（±2s 容设置样本到断言间的执行间隙）
+        assertTrue("offset ${nowProvider.offset()}", abs(nowProvider.offset() - 120_000L) <= 2_000)
     }
 
     /** 记录每次后端调用所在线程的后端包装（行为原样委托给内存实现）。 */

@@ -17,6 +17,7 @@ import org.zero.wumi.data.local.entity.SettingEntity
 import org.zero.wumi.data.local.entity.TransactionEntity
 import org.zero.wumi.di.KEY_SYNC_DAV_PASS
 import org.zero.wumi.sync.crypto.AndroidPassStore
+import org.zero.wumi.time.KEY_CLOCK_OFFSET_MS
 import java.io.File
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -30,7 +31,8 @@ private const val DEVICE_ID_SETTING_KEY = "deviceId"
  * - `deviceId`：设备身份，同步基因的「最后修改者」；随备份走会让换机后的两台设备共用同一身份；
  * - 同步凭据与口令校验材料（WebDAV 应用密码明文、Keystore 口令密文、PassStore 校验盐与
  *   校验值）：设备私有秘密，随 JSON 导出/滚动备份离开设备即扩大泄露面
- *   （passCheck/passStoreSalt 是加密口令的离线验证材料）。
+ *   （passCheck/passStoreSalt 是加密口令的离线验证材料）；
+ * - `clockOffsetMs`：本机钟相对服务器钟的对时偏移（v0.4），随备份走会让本机偏移错套他机时钟。
  */
 private val DEVICE_LOCAL_SETTINGS_KEYS = setOf(
     DEVICE_ID_SETTING_KEY,
@@ -38,6 +40,9 @@ private val DEVICE_LOCAL_SETTINGS_KEYS = setOf(
     AndroidPassStore.KEY_PASS_SALT,
     AndroidPassStore.KEY_PASS_CHECK,
     KEY_SYNC_DAV_PASS,
+    // 对时偏移是「本机钟相对服务器钟」的差值（v0.4 Task 4）：随备份走到他机会把 A 机偏移
+    // 套到 B 机钟上；恢复时保留本机现值，下次同步会重新采样校正
+    KEY_CLOCK_OFFSET_MS,
 )
 
 /**

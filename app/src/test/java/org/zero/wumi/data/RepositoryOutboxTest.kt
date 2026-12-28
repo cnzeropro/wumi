@@ -20,6 +20,7 @@ import org.zero.wumi.data.local.entity.AccountEntity
 import org.zero.wumi.data.local.entity.AccountType
 import org.zero.wumi.data.local.entity.OutboxEntity
 import org.zero.wumi.data.repo.TransactionRepository
+import org.zero.wumi.time.NowProvider
 import org.zero.wumi.util.uuid7
 
 @RunWith(RobolectricTestRunner::class)
@@ -99,6 +100,28 @@ class RepositoryOutboxTest {
         val tx = db.transactionDao().observeRange(0, Long.MAX_VALUE).first().first()
         assertEquals("USD", tx.tx.currency)
         assertEquals(tx.tx.amountMinor, tx.tx.baseAmountMinor)
+    }
+
+    @Test
+    fun now_provider_shifts_sync_genes_but_not_business_date() = runTest {
+        // 注入偏移恰 +60s 的 NowProvider：offset = server − sampledAt 两次取同一墙钟基准，消抖动
+        val np = NowProvider()
+        np.setOffset(serverTimeMs = System.currentTimeMillis() + 60_000, sampledAtMs = System.currentTimeMillis())
+        val shifted = TransactionRepository(db, db.transactionDao(), db.outboxDao(), dev, nowProvider = np)
+
+        val a = seedAccount()
+        val sysBefore = System.currentTimeMillis()
+        val id = shifted.addExpense(100, "CNY", a.id, null, date = System.currentTimeMillis(), note = "")
+        val sysAfter = System.currentTimeMillis()
+
+        // 同步基因（createdAt/updatedAt/queuedAt）走对时后的 now ≈ 系统时间 + 60s
+        val tx = db.transactionDao().getById(id)!!
+        assertTrue("createdAt ${tx.createdAt}", tx.createdAt in (sysBefore + 60_000L)..(sysAfter + 60_000L))
+        assertTrue("updatedAt ${tx.updatedAt}", tx.updatedAt in (sysBefore + 60_000L)..(sysAfter + 60_000L))
+        val entry = db.outboxDao().pending().single { it.recordId == id }
+        assertTrue("queuedAt ${entry.queuedAt}", entry.queuedAt in (sysBefore + 60_000L)..(sysAfter + 60_000L))
+        // 业务时间（date = 用户记账时刻）保持系统时间，不随对时偏移漂移
+        assertTrue("date ${tx.date}", tx.date in sysBefore..sysAfter)
     }
 
     @Test

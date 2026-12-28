@@ -35,6 +35,7 @@ import org.zero.wumi.sync.backend.SyncBackend
 import org.zero.wumi.sync.crypto.CryptoEngine
 import org.zero.wumi.sync.crypto.PassStore
 import org.zero.wumi.sync.crypto.WrongPassException
+import org.zero.wumi.time.NowProvider
 
 /**
  * 全量快照（压实与首初始化共用）：本机当前全表行的 [OpEntity] 集，云端单独成文件。
@@ -83,6 +84,8 @@ private data class Snapshot(val entities: List<OpEntity>)
  * @param scope 防抖调度作用域（@ApplicationScope 进程级单例）；null = 未装配（旧测试直构造），
  *   自动触发为无操作、状态流仅承载手动 sync 的相位
  * @param settings 键值存取（最近同步时间读写 + 已配置门禁）；null 同上
+ * @param nowProvider 对时采样落点（v0.4）：会话结束把后端 `Date` 头样本写入偏移；
+ *   null = 未装配（旧测试直构造，不对时）
  */
 class SyncEngine(
     private val db: WumiDatabase,
@@ -92,6 +95,7 @@ class SyncEngine(
     private val clock: () -> Long = System::currentTimeMillis,
     @ApplicationScope private val scope: CoroutineScope? = null,
     private val settings: SettingDao? = null,
+    private val nowProvider: NowProvider? = null,
 ) {
 
     /** 会话结果：成功 / 失败（中文原因，直供 UI） / 离线（网络层失败，静默待补同步）。 */
@@ -236,7 +240,15 @@ class SyncEngine(
     private suspend fun doSync(): SyncResult = withContext(Dispatchers.Default) {
         val pass = passStore.load() ?: return@withContext SyncResult.Failed("未配置加密口令")
         try {
-            runSession(backendFactory(), pass)
+            val backend = backendFactory()
+            try {
+                runSession(backend, pass)
+            } finally {
+                // 对时采样（v0.4）：会话内任一成功响应的 `Date` 头即服务器钟样本，会话成败与否
+                // 均采样（失败会话同样见过响应）；sampledAt 取真实墙钟而非注入 clock——采样度量
+                // 的是本机系统钟与服务器钟的偏差，测试冻结的假时钟不得污染偏移
+                backend.lastServerTimeMs?.let { nowProvider?.setOffset(it, System.currentTimeMillis()) }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: ServerBusyException) {

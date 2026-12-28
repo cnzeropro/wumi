@@ -29,6 +29,12 @@ class InMemoryWebDav(var fault: Fault = Fault.None) : SyncBackend {
 
     private val random = SecureRandom()
 
+    /** 测试注入的服务器时间（epoch 毫秒）：非 null 即作为 [lastServerTimeMs] 暴露，模拟响应 `Date` 头供对时演练。 */
+    var serverTimeMs: Long? = null
+
+    /** 内存后端无 HTTP 语义：直接透出注入的服务器时间（null = 未提供）。 */
+    override val lastServerTimeMs: Long? get() = serverTimeMs
+
     override suspend fun get(path: String): FileWithEtag? {
         requireAvailable()
         yield()

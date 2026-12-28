@@ -70,4 +70,10 @@ interface SyncBackend {
      * 创建目录；幂等——已存在（或因子文件隐式存在）时不报错、不改变任何 ETag。
      */
     suspend fun mkdir(path: String)
+
+    /**
+     * 最近一次成功响应的 `Date` 头换算的 epoch 毫秒（RFC 1123，秒精度）；
+     * 后端不支持或尚未取到响应时为 null。供 SyncEngine 会话结束处时钟对时采样（NowProvider）。
+     */
+    val lastServerTimeMs: Long? get() = null
 }

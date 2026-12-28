@@ -19,6 +19,7 @@ import kotlinx.coroutines.launch
 import org.zero.wumi.data.local.dao.SettingDao
 import org.zero.wumi.data.repo.CurrencyRepository
 import org.zero.wumi.sync.engine.SyncEngine
+import org.zero.wumi.time.NowProvider
 import org.zero.wumi.work.DailyBackupWorker
 import org.zero.wumi.work.applyAutoSync
 import org.zero.wumi.work.applyPeriodicSync
@@ -39,6 +40,9 @@ class WumiApplication : Application(), Configuration.Provider {
 
     @Inject
     lateinit var syncEngine: SyncEngine
+
+    @Inject
+    lateinit var nowProvider: NowProvider
 
     /** 进程级作用域：启动期一次性注册用，随进程消亡，无需显式取消；未捕获异常仅记日志，不崩进程。 */
     private val appScope = CoroutineScope(
@@ -65,6 +69,9 @@ class WumiApplication : Application(), Configuration.Provider {
         )
         // 每周汇率拉取（v0.2，可关）：异步读开关后入队/取消，不阻塞 onCreate
         appScope.launch { applyAutoSync(this@WumiApplication, currencyRepo) }
+        // 对时偏移读回（v0.4）：进程重启后 NowProvider 内存偏移归零，启动即恢复上次采样值，
+        // 首次同步前的写入也用对时后的时间戳
+        appScope.launch { nowProvider.restore() }
         // 6h 周期同步（v0.3 Task 11）：已配置（syncUrl 非空）才注册，断开即取消——fx 开关同款异步判定
         appScope.launch { applyPeriodicSync(this@WumiApplication, settingDao) }
         // 回前台防抖 5s 触发（引擎内再过「outbox 非空且已配置」门禁，未配置用户零打扰）

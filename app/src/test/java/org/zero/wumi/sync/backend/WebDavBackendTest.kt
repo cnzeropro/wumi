@@ -148,6 +148,37 @@ class WebDavBackendTest {
         assertThrows<IOException> { backend.list("/wumi/") }
     }
 
+    // ---- Date 头对时采样（v0.4 Task 4）----
+
+    @Test
+    fun successful_response_records_date_header_as_last_server_time() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody("cipher").setHeader("Date", "Wed, 01 Jan 2025 00:00:00 GMT"),
+        )
+
+        assertNull(backend.lastServerTimeMs) // 尚未收到任何响应
+        backend.get("/wumi/manifest.json.enc")
+        // RFC 1123（秒精度）解析为 epoch 毫秒：2025-01-01T00:00:00Z
+        assertEquals(1_735_689_600_000L, backend.lastServerTimeMs)
+    }
+
+    @Test
+    fun response_without_date_header_keeps_last_server_time_null() = runTest {
+        server.enqueue(MockResponse().setResponseCode(200).setBody("cipher"))
+        backend.get("/wumi/manifest.json.enc")
+        assertNull(backend.lastServerTimeMs)
+    }
+
+    @Test
+    fun unparseable_date_header_keeps_previous_value() = runTest {
+        server.enqueue(MockResponse().setResponseCode(200).setBody("a").setHeader("Date", "Wed, 01 Jan 2025 00:00:00 GMT"))
+        backend.get("/a.enc")
+        server.enqueue(MockResponse().setResponseCode(200).setBody("b").setHeader("Date", "not-a-date"))
+        backend.get("/b.enc")
+        // 不可解析不覆盖已有样本，也不抛出（对时尽力而为）
+        assertEquals(1_735_689_600_000L, backend.lastServerTimeMs)
+    }
+
     @Test
     fun mkdir_is_idempotent_across_201_and_405() = runTest {
         server.enqueue(MockResponse().setResponseCode(201))

@@ -3,6 +3,8 @@ package org.zero.wumi.sync.backend
 import java.io.IOException
 import java.io.StringReader
 import java.net.URI
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -56,6 +58,14 @@ class WebDavBackend(
             )
         }
         .build()
+
+    /**
+     * 最近一次成功响应的 `Date` 头（epoch 毫秒）：SyncEngine 会话结束采样对时用。
+     * IO 线程写、会话收尾读，@Volatile 保可见性。
+     */
+    @Volatile
+    override var lastServerTimeMs: Long? = null
+        private set
 
     override suspend fun get(path: String): FileWithEtag? = withContext(Dispatchers.IO) {
         val request = Request.Builder().url(url(path)).get().build()
@@ -197,7 +207,26 @@ class WebDavBackend(
         } catch (e: Exception) {
             throw IOException("WebDAV ${request.method} ${request.url} failed", e)
         }
-        return response.use(transform)
+        return response.use {
+            recordServerTime(it)
+            transform(it)
+        }
+    }
+
+    /**
+     * 采样成功响应（2xx，含 207）的 `Date` 头为服务器时间样本；头缺失或不可解析保持
+     * 原值不变、不抛（对时尽力而为，绝不影响同步）。秒精度损失（≤1s）远小于设备间
+     * 时钟漂移，可忽略。
+     */
+    private fun recordServerTime(response: Response) {
+        if (!response.isSuccessful) return
+        val date = response.header("Date") ?: return
+        val serverMs = try {
+            ZonedDateTime.parse(date, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
+        } catch (_: Exception) {
+            return
+        }
+        lastServerTimeMs = serverMs
     }
 
     companion object {

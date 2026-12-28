@@ -13,6 +13,7 @@ import org.zero.wumi.data.local.entity.TransactionEntity
 import org.zero.wumi.data.local.entity.TxType
 import org.zero.wumi.di.DeviceId
 import org.zero.wumi.sync.engine.SyncEngine
+import org.zero.wumi.time.NowProvider
 import org.zero.wumi.util.FxConverter
 import org.zero.wumi.util.uuid7
 import javax.inject.Inject
@@ -30,6 +31,8 @@ class TransactionRepository @Inject constructor(
     @DeviceId private val deviceId: String,
     /** 写入尾部触发 30s 防抖同步；可空默认仅为兼容旧测试直构造（生产由 Hilt 注入引擎单例）。 */
     private val syncEngine: SyncEngine? = null,
+    /** 同步基因时间戳源（对时偏移，v0.4）；默认实例偏移 0，行为同 System.currentTimeMillis()（测试直构造兼容）。 */
+    private val nowProvider: NowProvider = NowProvider(),
 ) {
     fun observeRange(from: Long, to: Long): Flow<List<TxWithRefs>> = txDao.observeRange(from, to)
 
@@ -104,7 +107,7 @@ class TransactionRepository @Inject constructor(
         date: Long,
         note: String,
     ) {
-        val now = System.currentTimeMillis()
+        val now = nowProvider.now()
         val old = txDao.getById(id) ?: return
         db.withTransaction {
             txDao.insert(
@@ -121,7 +124,7 @@ class TransactionRepository @Inject constructor(
 
     /** 软删除（写墓碑）并入队 outbox，同一事务。 */
     suspend fun softDelete(id: String) {
-        val now = System.currentTimeMillis()
+        val now = nowProvider.now()
         db.withTransaction {
             txDao.softDelete(id, now, deviceId)
             outboxDao.enqueue(OutboxEntity(entityType = "transaction", recordId = id, queuedAt = now))
@@ -142,7 +145,7 @@ class TransactionRepository @Inject constructor(
         date: Long,
         note: String,
     ): String {
-        val now = System.currentTimeMillis()
+        val now = nowProvider.now()
         val tx = TransactionEntity(
             id = uuid7(now),
             type = type,
