@@ -21,6 +21,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.zero.wumi.data.backup.BackupManager
 import org.zero.wumi.data.local.WumiDatabase
+import org.zero.wumi.data.local.dao.SettingDao
 import org.zero.wumi.data.local.entity.AccountEntity
 import org.zero.wumi.data.local.entity.AccountType
 import org.zero.wumi.data.local.entity.OutboxEntity
@@ -945,18 +946,31 @@ class SyncEngineTest {
 
     @Test
     fun sync_samples_server_time_into_now_provider() = runTest {
+        // 采样点紧贴响应（spec §3）：每个后端调用正常返回、服务器时间值与上次不同时记
+        // (serverMs, 本机收到时刻)，会话结束取最后样本落盘——最后一个响应之后的收尾工作
+        // （解密清单的 PBKDF2、finalize 事务）不得计入偏移，否则偏移系统性偏小
         val nowProvider = NowProvider()
-        backend.serverTimeMs = System.currentTimeMillis() + 120_000
+        val syncStart = System.currentTimeMillis()
+        // 服务器钟冻结（值恒定）：仅首个响应记录样本，其收到时刻 ≈ syncStart；期望偏移 ≈ +120s
+        backend.serverTimeMs = syncStart + 120_000
+        // 最后一个后端调用之后注入确定的长延时：finalize 的 seen 记账 put 睡 3s 真实时间
+        // （runTest 的虚拟 delay 不推真实墙钟、区分不了采样点，故用 Thread.sleep）
+        val realDao = db.settingDao()
+        val slowDao = object : SettingDao by realDao {
+            override suspend fun put(e: SettingEntity) {
+                if (e.key == KEY_SEEN_SNAPSHOTS) Thread.sleep(3_000)
+                realDao.put(e)
+            }
+        }
 
         assertEquals(
             SyncEngine.SyncResult.Success,
-            SyncEngine(db, { backend }, passStore, "dev-a", nowProvider = nowProvider).sync(),
+            SyncEngine(db, { backend }, passStore, "dev-a", settings = slowDao, nowProvider = nowProvider).sync(),
         )
 
-        // offset = serverTimeMs − 采样时刻 ≈ +120s。采样在会话结束时（样本为会话内最后一个响应的
-        // Date 头），v0.4 流程的会话体含 3 次加解密（各 210k 迭代 PBKDF2），负载下耗时秒级——
-        // 容差 ±10s 吸收会话时长，仍足以钉住「确有采样、符号与量级正确」
-        assertTrue("offset ${nowProvider.offset()}", abs(nowProvider.offset() - 120_000L) <= 10_000)
+        // offset = serverMs − 首个响应的本机时刻 ≈ +120s（容差 1s 吸收首响应耗时）；
+        // 旧采样点（会话结束才取本机时刻）把 finalize 的 ≥3s 延时计入，偏移 ≤ +117s，差 ≥3s
+        assertTrue("offset ${nowProvider.offset()}", abs(nowProvider.offset() - 120_000L) <= 1_000)
     }
 
     /**

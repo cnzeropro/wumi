@@ -10,9 +10,11 @@ const val KEY_CLOCK_OFFSET_MS = "clockOffsetMs"
 /**
  * 应用统一时间源：`now() = 系统时间 + 时钟偏移`。
  *
- * 偏移来自 WebDAV 服务器 `Date` 头采样（SyncEngine 会话结束处调 [setOffset]），使各设备
- * 写入的同步基因时间戳（createdAt/updatedAt/queuedAt/rateUpdatedAt）对齐到同一把钟——
- * 否则时钟偏快的设备在 LWW 合并中「赢家通吃」。只校正同步基因时间戳，不校正业务时间
+ * 偏移来自 WebDAV 服务器 `Date` 头采样：SyncEngine 会话内每个后端调用返回后记录
+ * `(服务器时间, 本机收到时刻)` 样本，会话结束取最后样本调 [setOffset]（采样点紧贴
+ * 响应，最后响应之后的收尾工作不计入偏移），使各设备写入的同步基因时间戳
+ * （createdAt/updatedAt/queuedAt/rateUpdatedAt）对齐到同一把钟——否则时钟偏快的设备
+ * 在 LWW 合并中「赢家通吃」。只校正同步基因时间戳，不校正业务时间
  * （交易的 `date` 是用户记账时刻，保持系统时间）。
  *
  * 未注入 [settingDao] 时偏移只驻内存（测试直构造默认实例即此形态，偏移恒 0）；

@@ -73,7 +73,8 @@ interface SyncBackend {
 
     /**
      * 最近一次成功响应的 `Date` 头换算的 epoch 毫秒（RFC 1123，秒精度）；
-     * 后端不支持或尚未取到响应时为 null。供 SyncEngine 会话结束处时钟对时采样（NowProvider）。
+     * 后端不支持或尚未取到响应时为 null。供 SyncEngine 逐响应时钟对时采样（NowProvider）：
+     * 调用正常返回后读取，值与上次采到不同时与当前时刻配对记录。
      */
     val lastServerTimeMs: Long? get() = null
 }

@@ -31,7 +31,9 @@ import org.zero.wumi.di.ApplicationScope
 import org.zero.wumi.di.DeviceId
 import org.zero.wumi.di.KEY_LAST_SYNC_AT
 import org.zero.wumi.di.KEY_SYNC_URL
+import org.zero.wumi.sync.backend.FileWithEtag
 import org.zero.wumi.sync.backend.PutResult
+import org.zero.wumi.sync.backend.RemoteFile
 import org.zero.wumi.sync.backend.ServerBusyException
 import org.zero.wumi.sync.backend.SyncBackend
 import org.zero.wumi.time.NowProvider
@@ -50,6 +52,48 @@ private data class Snapshot(val entities: List<OpEntity>)
 
 /** 目录对账发现的「清单外文件」：仓内相对路径（对账义务方重新登记的候选）。 */
 private data class UnlistedFiles(val shards: List<String>, val snapshots: List<String>)
+
+/**
+ * 对时采样包装（v0.4 采样点紧贴响应，spec §3）：每个后端调用**正常返回后**检查
+ * [inner] 的 `lastServerTimeMs`，值与上次采到的**不同**才记录样本 `(serverMs, 本机收到时刻)`。
+ *
+ * 为什么逐响应采样：v0.4 会话的最后一个响应之后还有解密清单的一整次 PBKDF2 与收尾事务，
+ * 若等到会话结束才取本机时刻，这些耗时全被算进偏移（偏移系统性偏小）。
+ *
+ * 为什么值变化守卫：404/412 等不刷新 `Date` 头的响应不会更新 `lastServerTimeMs`——没有
+ * 守卫会把**旧服务器时间**配上**新时刻**，同样污染偏移；值变了才说明这是新样本。
+ * 抛异常的调用不采样（无完整响应）。`sampledAt` 用真实墙钟而非注入 clock：采样度量的是
+ * 本机系统钟与服务器钟的偏差，测试冻结的假时钟不得污染偏移。
+ */
+private class SamplingBackend(private val inner: SyncBackend) : SyncBackend by inner {
+
+    /** 上次采到的服务器时间（值变化守卫的记忆）。 */
+    private var lastSampledServerMs: Long? = null
+
+    /** 最后记录的样本 `(服务器时间, 本机收到时刻)`；尚无样本为 null，供会话结束落盘。 */
+    var lastSample: Pair<Long, Long>? = null
+        private set
+
+    override suspend fun get(path: String): FileWithEtag? = inner.get(path).also { sample() }
+
+    override suspend fun put(path: String, bytes: ByteArray, ifMatch: String?): PutResult =
+        inner.put(path, bytes, ifMatch).also { sample() }
+
+    override suspend fun list(path: String): List<RemoteFile> = inner.list(path).also { sample() }
+
+    override suspend fun mkdir(path: String) {
+        inner.mkdir(path)
+        sample()
+    }
+
+    private fun sample() {
+        val serverMs = inner.lastServerTimeMs ?: return
+        if (serverMs != lastSampledServerMs) {
+            lastSampledServerMs = serverMs
+            lastSample = serverMs to System.currentTimeMillis()
+        }
+    }
+}
 
 /**
  * 同步会话引擎（v0.4 manifest v2）：本地 Room 唯一真相源不变，云端只存密文分片。
@@ -109,7 +153,9 @@ private data class UnlistedFiles(val shards: List<String>, val snapshots: List<S
  * @param settings 键值存取（最近同步时间 + 已配置门禁 + 本机进度态四键）；null 同上，
  *   进度态退化为引擎内存（consumedShards/seenSnapshots/pushSeq 驻实例字段，reconcilePending
  *   仅会话内有效），行为退化为「每次全量重拉」——保证既有直构造的测试可运行
- * @param nowProvider 对时采样落点（v0.4）：会话结束把后端 `Date` 头样本写入偏移；
+ * @param nowProvider 对时采样落点（v0.4）：会话内每个后端调用返回后、服务器时间值与上次
+ *   不同时记 `(serverMs, 收到时刻)` 样本（[SamplingBackend]），会话结束取最后样本写入偏移——
+ *   采样紧贴响应，最后响应之后的 PBKDF2 与收尾事务不计入偏移（spec §3）；
  *   null = 未装配（旧测试直构造，不对时）
  */
 class SyncEngine(
@@ -278,14 +324,13 @@ class SyncEngine(
     private suspend fun doSync(): SyncResult = withContext(Dispatchers.Default) {
         val pass = passStore.load() ?: return@withContext SyncResult.Failed("未配置加密口令")
         try {
-            val backend = backendFactory()
+            val sampling = SamplingBackend(backendFactory())
             try {
-                runSession(backend, pass)
+                runSession(sampling, pass)
             } finally {
-                // 对时采样（v0.4）：会话内任一成功响应的 `Date` 头即服务器钟样本，会话成败与否
-                // 均采样（失败会话同样见过响应）；sampledAt 取真实墙钟而非注入 clock——采样度量
-                // 的是本机系统钟与服务器钟的偏差，测试冻结的假时钟不得污染偏移
-                backend.lastServerTimeMs?.let { nowProvider?.setOffset(it, System.currentTimeMillis()) }
+                // 对时采样落盘（v0.4 采样点紧贴响应）：取逐响应记录的最后样本，每会话仍只
+                // 持久化一次；会话成败与否均采样（失败会话同样见过响应）
+                sampling.lastSample?.let { (serverMs, sampledAt) -> nowProvider?.setOffset(serverMs, sampledAt) }
             }
         } catch (e: CancellationException) {
             throw e

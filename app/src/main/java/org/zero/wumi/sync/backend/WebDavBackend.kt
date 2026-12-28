@@ -60,8 +60,8 @@ class WebDavBackend(
         .build()
 
     /**
-     * 最近一次成功响应的 `Date` 头（epoch 毫秒）：SyncEngine 会话结束采样对时用。
-     * IO 线程写、会话收尾读，@Volatile 保可见性。
+     * 最近一次成功响应的 `Date` 头（epoch 毫秒）：SyncEngine 逐响应对时采样用
+     * （调用返回后读取、值变化时与当前时刻配对）。IO 线程写、采样方读，@Volatile 保可见性。
      */
     @Volatile
     override var lastServerTimeMs: Long? = null
