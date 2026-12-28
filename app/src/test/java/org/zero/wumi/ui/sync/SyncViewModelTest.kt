@@ -158,7 +158,7 @@ class SyncViewModelTest {
         vm.saveAndTest().join()
         assertEquals("连接成功", nextMessage()) // 先消费保存时的提示，避免断言吃到旧消息
         db.settingDao().put(SettingEntity(KEY_LAST_SYNC_AT, "123"))
-        // 本机进度态四键（v0.4）：断开时一并清除（重连同一仓库会全量重拉对齐，进度留着只会误导）
+        // 本机进度态四键（v0.4）：三键断开时清除（重连同一仓库会全量重拉对齐，进度留着只会误导）
         db.settingDao().put(SettingEntity(KEY_CONSUMED_SHARDS, """["ops/0001-a-1234.json.enc"]"""))
         db.settingDao().put(SettingEntity(KEY_SEEN_SNAPSHOTS, """["snapshots/snap-1-a-1234.json.enc"]"""))
         db.settingDao().put(SettingEntity(KEY_PUSH_SEQ, "3"))
@@ -172,7 +172,8 @@ class SyncViewModelTest {
         assertNull(db.settingDao().get(KEY_CONSUMED_SHARDS))
         assertNull(db.settingDao().get(KEY_SEEN_SNAPSHOTS))
         assertNull(db.settingDao().get(KEY_PUSH_SEQ))
-        assertNull(db.settingDao().get(KEY_RECONCILE_PENDING))
+        // 对账义务是对云端仓库的义务（spec §1.7）：断开重连后首个会话仍须对账，履行完毕自行解除
+        assertEquals("义务键保留至履行完毕", "true", db.settingDao().get(KEY_RECONCILE_PENDING))
         assertNull(passStore.pass)
         assertFalse(vm.syncConfig.value.passStored)
         assertFalse(vm.status.value.configured)
@@ -208,6 +209,51 @@ class SyncViewModelTest {
         vm.saveAndTest().join()
 
         assertEquals("123", db.settingDao().get(KEY_LAST_SYNC_AT))
+    }
+
+    @Test
+    fun saveAndTest_clears_progress_keys_but_keeps_reconcile_when_repo_changes() = runTest(dispatcher) {
+        advanceUntilIdle()
+        vm.fillForm()
+        vm.saveAndTest().join()
+        assertEquals("连接成功", nextMessage())
+        db.settingDao().put(SettingEntity(KEY_LAST_SYNC_AT, "123"))
+        db.settingDao().put(SettingEntity(KEY_CONSUMED_SHARDS, """["ops/0001-a-1234.json.enc"]"""))
+        db.settingDao().put(SettingEntity(KEY_SEEN_SNAPSHOTS, """["snapshots/snap-1-a-1234.json.enc"]"""))
+        db.settingDao().put(SettingEntity(KEY_PUSH_SEQ, "3"))
+        db.settingDao().put(SettingEntity(KEY_RECONCILE_PENDING, "true"))
+
+        // 换仓库：上一个仓库的消费进度对新仓库没有意义，与断开对齐清除；义务键保留
+        vm.update { it.copy(url = "https://other.example.com/dav/") }
+        vm.saveAndTest().join()
+
+        assertNull(db.settingDao().get(KEY_LAST_SYNC_AT))
+        assertNull(db.settingDao().get(KEY_CONSUMED_SHARDS))
+        assertNull(db.settingDao().get(KEY_SEEN_SNAPSHOTS))
+        assertNull(db.settingDao().get(KEY_PUSH_SEQ))
+        assertEquals("义务键保留（是对云端仓库的义务，与换库无关）", "true", db.settingDao().get(KEY_RECONCILE_PENDING))
+    }
+
+    @Test
+    fun saveAndTest_keeps_all_progress_keys_when_repo_unchanged() = runTest(dispatcher) {
+        advanceUntilIdle()
+        vm.fillForm()
+        vm.saveAndTest().join()
+        assertEquals("连接成功", nextMessage())
+        db.settingDao().put(SettingEntity(KEY_LAST_SYNC_AT, "123"))
+        db.settingDao().put(SettingEntity(KEY_CONSUMED_SHARDS, """["ops/0001-a-1234.json.enc"]"""))
+        db.settingDao().put(SettingEntity(KEY_SEEN_SNAPSHOTS, """["snapshots/snap-1-a-1234.json.enc"]"""))
+        db.settingDao().put(SettingEntity(KEY_PUSH_SEQ, "3"))
+        db.settingDao().put(SettingEntity(KEY_RECONCILE_PENDING, "true"))
+
+        // 同一仓库重复保存（如只改应用密码）：本机进度态一键都不清
+        vm.saveAndTest().join()
+
+        assertEquals("123", db.settingDao().get(KEY_LAST_SYNC_AT))
+        assertEquals("""["ops/0001-a-1234.json.enc"]""", db.settingDao().get(KEY_CONSUMED_SHARDS))
+        assertEquals("""["snapshots/snap-1-a-1234.json.enc"]""", db.settingDao().get(KEY_SEEN_SNAPSHOTS))
+        assertEquals("3", db.settingDao().get(KEY_PUSH_SEQ))
+        assertEquals("true", db.settingDao().get(KEY_RECONCILE_PENDING))
     }
 
     @Test

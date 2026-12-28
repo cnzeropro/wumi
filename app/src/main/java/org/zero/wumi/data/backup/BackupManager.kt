@@ -160,6 +160,11 @@ class BackupManager(
      * 数据就从同步线上消失。归零后的语义结论：恢复 = 本地数据回滚到备份；下次同步按 LWW
      * 重新对齐同步线（已同步过的变更会回来，未同步过的变更被干净撤销）。`pushSeq`（单调
      * 计数，随机后缀兜底唯一性）与 `reconcilePending`（对云端清单的义务，与本地数据无关）照旧保留。
+     *
+     * **调用方必须保证恢复期间没有在途同步会话**（先等会话结束、再暂停新会话——spec §1.7
+     * 已知约束）：本方法与 SyncEngine 会话之间没有互斥，若恢复落在某个会话的中途，该会话
+     * 内存里的进度集合会在恢复之后被原样回写，「进度归零」被击穿。v0.4 的恢复备份尚无
+     * 生产调用方（仅测试调用），恢复入口接入 UI 前必须落实此约束。
      */
     suspend fun restoreFrom(file: File) {
         val data = withContext(Dispatchers.IO) { json.decodeFromString<BackupFile>(file.readText()) }

@@ -4,8 +4,11 @@ package org.zero.wumi.sync.engine
  * 同步本机进度态的 settings 键（v0.4 manifest v2）。独立于 [SyncEngine] 放顶层常量，
  * 供设置页与 [org.zero.wumi.data.backup.BackupManager] 引用而不依赖引擎重类。
  *
- * 四键均为设备本地态：不入备份/导出（BackupManager 的本机态键过滤），断开同步时由设置页
- * 一并清除。引擎未装配 settings（旧测试直构造）时不持久化，行为退化为每次全量重拉。
+ * 四键均为设备本地态：不入备份/导出（BackupManager 的本机态键过滤）。断开同步或换仓库时
+ * 由设置页清除**三键**（consumedShards/seenSnapshots/pushSeq——上一个仓库的进度对新仓库
+ * 没有意义）；[KEY_RECONCILE_PENDING] 例外保留——它是对云端仓库的义务，与本地数据、与
+ * 是否仍连着它无关，履行完毕自行解除（spec §1.7）。引擎未装配 settings（旧测试直构造）
+ * 时不持久化，行为退化为每次全量重拉。
  */
 
 /** 本机已完整消费的分片路径集合（JSON 数组 `List<String>`，仓内相对路径）。 */
@@ -24,6 +27,7 @@ const val KEY_PUSH_SEQ = "pushSeq"
  * 对账义务标志（"true"/"false"）：记录本机对云端清单做过一次无法区分「真创建」与「覆盖」的
  * 写入（首初始化的 create-only 盲写，覆盖型服务器上两者不可分辨）。必须等目录对账完成——
  * 清单外文件全部重新登记或确认无法登记——才能清除；会话失败（冲突超限等）时保持 true，
- * 下次会话继续对账。
+ * 下次会话继续对账。**断开同步、换仓库时同样保留**（是对云端仓库的义务，与本地数据、
+ * 与是否仍连着它无关）；义务未了时即使 outbox 为空也会在回前台触发点排期一次同步。
  */
 const val KEY_RECONCILE_PENDING = "reconcilePending"
