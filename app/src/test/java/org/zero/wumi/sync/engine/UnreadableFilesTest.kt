@@ -1,5 +1,6 @@
 package org.zero.wumi.sync.engine
 
+import java.io.IOException
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
@@ -169,6 +170,47 @@ class UnreadableFilesTest {
             backend.fault = Fault.None
             assertEquals(SyncEngine.SyncResult.Success, engine(dbB, "dev-b").sync())
             assertEquals("恢复后正常计数", mapOf(shard1 to 1), readUnreadableFailuresOf(dbB))
+        } finally {
+            dbB.close()
+        }
+    }
+
+    // ---- 4b 分片 GET 的网络异常：会话 Offline、不计失败、恢复后从零计数（审查 Important 1） ----
+
+    /** 仅对目标路径的 GET 抛 IOException（其余一切正常）：拉取**中途**的网络故障形态。 */
+    private fun ioFaultingGet(targetPath: String): SyncBackend = object : SyncBackend by backend {
+        override suspend fun get(path: String): FileWithEtag? {
+            if (path == targetPath) throw IOException("transient network failure on shard get")
+            return backend.get(path)
+        }
+    }
+
+    @Test
+    fun shard_get_io_exception_offline_without_counting_then_applies_cleanly() = runTest {
+        val seeded = seedTx(2_500, database = db)
+        engine().sync()
+        val shard1 = decodeManifestOf(backend, pass).shards.single()
+
+        val dbB = newPeerDb()
+        try {
+            // 用例 4 的全后端离线在首个清单 GET 即失败，到不了分片拉取；本用例只对该分片
+            // 路径的 GET 抛 IOException（清单与快照 GET 均正常）——故障点恰在拉取中途
+            val flaky = ioFaultingGet("$ROOT/$shard1")
+            assertEquals(
+                SyncEngine.SyncResult.Offline,
+                SyncEngine(dbB, { flaky }, passStore, "dev-b", settings = dbB.settingDao()).sync(),
+            )
+            assertEquals("网络层失败不计失败次数", emptyMap<String, Int>(), readUnreadableFailuresOf(dbB))
+            assertEquals(emptySet<String>(), readAbandonedOf(dbB))
+            assertFalse("该分片不在已消费集合", readConsumedOf(dbB).contains(shard1))
+            assertNull("IOException 在读取阶段上抛，合并事务未发生", dbB.transactionDao().getById(seeded.id))
+
+            // 撤掉故障再同步：该片正常应用，计数从零开始（未被上一次故障污染）
+            assertEquals(SyncEngine.SyncResult.Success, engine(dbB, "dev-b").sync())
+            assertTrue("恢复后正常记账", readConsumedOf(dbB).contains(shard1))
+            assertNotNull(dbB.transactionDao().getById(seeded.id))
+            assertEquals("计数从零开始", emptyMap<String, Int>(), readUnreadableFailuresOf(dbB))
+            assertEquals(emptySet<String>(), readAbandonedOf(dbB))
         } finally {
             dbB.close()
         }

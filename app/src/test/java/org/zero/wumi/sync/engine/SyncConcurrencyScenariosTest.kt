@@ -30,9 +30,10 @@ import org.zero.wumi.sync.engine.SyncEngine.Companion.MANIFEST_PATH
 import org.zero.wumi.sync.engine.SyncEngine.Companion.ROOT
 
 /**
- * 并发剧本测试（spec §10「并发剧本（补充）」，S1–S10）：三台互相盲写 / 并发增量 + CAS 冲突
+ * 并发剧本测试（spec §10「并发剧本（补充）」，S1–S11）：三台互相盲写 / 并发增量 + CAS 冲突
  * 重放 / 压实与登记竞争 / 离线设备跨压实 / 对账义务跨越压实 / 陈旧设备广播不回退他机 /
- * 多台同时未注册 / 崩溃窗口三态 / 会话期间继续记账 / 不可读与并发交叉。
+ * 多台同时未注册 / 崩溃窗口三态 / 会话期间继续记账 / 不可读与并发交叉 / 暂时 404 放弃后
+ * 他机压实回填。
  *
  * 每个剧本都用包装后端**真实制造交错**（首 GET 掩蔽、CAS 冲突注入、写前注入他机整会话、
  * createOverwritesExisting 开关），并同时断言**各设备数据终态**与**清单 / outbox / 本机进度键**。
@@ -61,60 +62,70 @@ class SyncConcurrencyScenariosTest {
     private fun engineOf(database: WumiDatabase, dev: String, dav: SyncBackend = backend) =
         SyncEngine(database, { dav }, passStore, dev, clock = { 1_000L }, settings = database.settingDao())
 
-    // ---- S1 三台互相盲写（坚果云开关），两种完成顺序 ----
+    // ---- S1 三台互相盲写（坚果云开关），两种完成顺序各一条 ----
+    // 原单用例串两种顺序全链，是全组最重用例（与另一 Gradle 构建并发时观测到超 runTest 60s），
+    // 拆成两条独立用例分摊时长；断言不弱化
+
+    /** S1 公共剧本：按 [order]（= 完成顺序）跑三台交错盲写首初始化并断言两波后收敛。 */
+    private suspend fun s1ThreeWayBlindWriteConverges(order: List<String>) {
+        val cloud = InMemoryWebDav().apply { createOverwritesExisting = true }
+        val dbs = order.associateWith { newSyncTestDb() }
+        try {
+            // 各设备离线记一笔（各带自己的一枚账户）
+            order.forEachIndexed { i, dev -> seedTx(100L + i, dev, now = 1_000L + i, dbs.getValue(dev)) }
+
+            // 嵌套注入链：Z 的首个写操作处跑完 Y 的整会话，Y 的首个写操作处跑完 X 的——
+            // 三台都在「清单不存在」的观察下交错首初始化，盲写互覆（后完成者覆盖先完成者）
+            val engines = mutableListOf<SyncEngine>()
+            for (dev in order) {
+                val inner = engines.lastOrNull()
+                val wrapped: SyncBackend = if (inner == null) cloud
+                else InterleavedBackend(cloud, inject = { assertEquals(SyncEngine.SyncResult.Success, inner.sync()) })
+                engines += engineOf(dbs.getValue(dev), dev, wrapped)
+            }
+            assertEquals(SyncEngine.SyncResult.Success, engines.last().sync())
+
+            // 第一波后：三台文件都在云端；清单（最后盲写者的对账产物）已含全部文件
+            val m1 = decodeManifestOf(cloud, pass)
+            order.forEach { dev ->
+                assertTrue("shard of $dev in manifest", m1.shards.any { "-$dev-" in it })
+                assertTrue("snapshot of $dev in manifest", m1.latestSnapshots.any { "-$dev-" in it })
+            }
+
+            // 第二波：被抹掉注册的两台各自「未注册即广播」补登记
+            engines.forEach { assertEquals(SyncEngine.SyncResult.Success, it.sync()) }
+
+            val m2 = decodeManifestOf(cloud, pass)
+            assertEquals(setOf("dev-a", "dev-b", "dev-c"), m2.devices.keys)
+            order.forEach { dev ->
+                val d = dbs.getValue(dev)
+                assertTrue("$dev outbox 全清", d.outboxDao().pending().isEmpty())
+                assertTrue("$dev 已消费清单全部分片", readConsumedOf(d).containsAll(m2.shards))
+            }
+
+            // 第四台全新设备同步后数据齐全
+            val dbD = newSyncTestDb()
+            try {
+                assertEquals(SyncEngine.SyncResult.Success, engineOf(dbD, "dev-d", cloud).sync())
+                assertEquals("三台交易齐全", 3, dbD.transactionDao().allForBackup().size)
+                assertEquals("三台账户齐全", 3, dbD.accountDao().allForBackup().size)
+            } finally {
+                dbD.close()
+            }
+        } finally {
+            dbs.values.forEach { it.close() }
+        }
+    }
 
     @Test
-    fun s1_three_way_blind_write_two_orders_converge() = runTest {
+    fun s1a_three_way_blind_write_order_a_b_c_converges() = runTest {
         // 完成顺序 = 列表顺序（最先完成者最内层被注入，最后完成者的盲写最终覆盖清单）
-        for (order in listOf(listOf("dev-a", "dev-b", "dev-c"), listOf("dev-b", "dev-a", "dev-c"))) {
-            val cloud = InMemoryWebDav().apply { createOverwritesExisting = true }
-            val dbs = order.associateWith { newSyncTestDb() }
-            try {
-                // 各设备离线记一笔（各带自己的一枚账户）
-                order.forEachIndexed { i, dev -> seedTx(100L + i, dev, now = 1_000L + i, dbs.getValue(dev)) }
+        s1ThreeWayBlindWriteConverges(listOf("dev-a", "dev-b", "dev-c"))
+    }
 
-                // 嵌套注入链：Z 的首个写操作处跑完 Y 的整会话，Y 的首个写操作处跑完 X 的——
-                // 三台都在「清单不存在」的观察下交错首初始化，盲写互覆（后完成者覆盖先完成者）
-                val engines = mutableListOf<SyncEngine>()
-                for (dev in order) {
-                    val inner = engines.lastOrNull()
-                    val wrapped: SyncBackend = if (inner == null) cloud
-                    else InterleavedBackend(cloud, inject = { assertEquals(SyncEngine.SyncResult.Success, inner.sync()) })
-                    engines += engineOf(dbs.getValue(dev), dev, wrapped)
-                }
-                assertEquals(SyncEngine.SyncResult.Success, engines.last().sync())
-
-                // 第一波后：三台文件都在云端；清单（最后盲写者的对账产物）已含全部文件
-                val m1 = decodeManifestOf(cloud, pass)
-                order.forEach { dev ->
-                    assertTrue("shard of $dev in manifest", m1.shards.any { "-$dev-" in it })
-                    assertTrue("snapshot of $dev in manifest", m1.latestSnapshots.any { "-$dev-" in it })
-                }
-
-                // 第二波：被抹掉注册的两台各自「未注册即广播」补登记
-                engines.forEach { assertEquals(SyncEngine.SyncResult.Success, it.sync()) }
-
-                val m2 = decodeManifestOf(cloud, pass)
-                assertEquals(setOf("dev-a", "dev-b", "dev-c"), m2.devices.keys)
-                order.forEach { dev ->
-                    val d = dbs.getValue(dev)
-                    assertTrue("$dev outbox 全清", d.outboxDao().pending().isEmpty())
-                    assertTrue("$dev 已消费清单全部分片", readConsumedOf(d).containsAll(m2.shards))
-                }
-
-                // 第四台全新设备同步后数据齐全
-                val dbD = newSyncTestDb()
-                try {
-                    assertEquals(SyncEngine.SyncResult.Success, engineOf(dbD, "dev-d", cloud).sync())
-                    assertEquals("三台交易齐全", 3, dbD.transactionDao().allForBackup().size)
-                    assertEquals("三台账户齐全", 3, dbD.accountDao().allForBackup().size)
-                } finally {
-                    dbD.close()
-                }
-            } finally {
-                dbs.values.forEach { it.close() }
-            }
-        }
+    @Test
+    fun s1b_three_way_blind_write_order_b_a_c_converges() = runTest {
+        s1ThreeWayBlindWriteConverges(listOf("dev-b", "dev-a", "dev-c"))
     }
 
     // ---- S2 并发增量 + CAS 冲突重放 ----
@@ -723,6 +734,75 @@ class SyncConcurrencyScenariosTest {
         assertEquals("放弃集合随离开清单裁剪", emptySet<String>(), readAbandonedOf(dbB))
         assertNull("文件离开清单 → 警告消失", crossEngine.syncState.value.notice)
         assertTrue("B 的 seen 含新快照", readSeenOf(dbB).containsAll(m.latestSnapshots))
+        dbB.close()
+    }
+
+    // ---- S11 暂时 404 → 放弃 → 他机压实后回填（对抗性推演的测试盲区） ----
+
+    @Test
+    fun s11_transient_404_abandons_then_foreign_compaction_refills() = runTest {
+        // 基底：A 建仓并真实压实一次，再推一片只存在于分片的新数据 t2（快照 K 早于 t2）——
+        // B 对该分片连续 3 会话 GET 404（服务器暂时异常，对他机 A 正常）而放弃后，t2 的唯一
+        // 回填通道是「他机消费该分片并压实，B 从新快照拿全量」
+        val t1 = seedTx(100, now = 1L, database = db)
+        val engineA = engineOf(db, "dev-a")
+        engineA.sync()
+        growShardCount(backend, pass, extra = 10)
+        engineA.sync() // 消费 filler 后压实：shards=[]、snaps=[K]（K 含 t1）
+        assertTrue("基底已压实", decodeManifestOf(backend, pass).shards.isEmpty())
+        val t2 = seedTx(200, now = 2L, database = db)
+        engineA.sync() // 推 shard2（含 t2）并登记；finalize 把它并入 A 的 consumed
+        val shard2 = decodeManifestOf(backend, pass).shards.single()
+        assertTrue("A 已消费 shard2", readConsumedOf(db).contains(shard2))
+        growShardCount(backend, pass, extra = 10) // 清单 11 片超阈值（filler 对 A、B 都可读）
+
+        // B：连续 3 会话对 shard2 GET 404；B 的压实重读逐会话被 404 短路（S10 同手法）——
+        // 剧本考察「他机压实」，B 不得在第 3 会话（放弃即满足前置）自行压实折叠该环节
+        val dbB = newSyncTestDb()
+        var bEngine: SyncEngine? = null
+        repeat(3) {
+            var manifestGets = 0
+            val transient = object : SyncBackend by backend {
+                override suspend fun get(path: String): FileWithEtag? {
+                    if (path == "$ROOT/$shard2") return null // 暂时 404：仅对 B 生效，A 走原生 backend
+                    if (path == MANIFEST_PATH && ++manifestGets >= 2) return null // 短路 B 的压实重读
+                    return backend.get(path)
+                }
+            }
+            bEngine = SyncEngine(dbB, { transient }, passStore, "dev-b", settings = dbB.settingDao())
+            assertEquals(SyncEngine.SyncResult.Success, bEngine!!.sync())
+        }
+        assertEquals("3 会话后放弃", setOf(shard2), readAbandonedOf(dbB))
+        assertEquals("放弃且仍在清单 → 警告置位", SyncEngine.NOTICE_UNREADABLE, bEngine!!.syncState.value.notice)
+        assertFalse("放弃的片未消费", readConsumedOf(dbB).contains(shard2))
+        assertNull("t2 仅存于分片，B 尚未拿到", dbB.transactionDao().getById(t2.id))
+        assertNotNull("基底数据经快照 K 到达", dbB.transactionDao().getById(t1.id))
+
+        // 他机 A 正常消费全部清单分片并压实：新快照 K2 含 t2（回填载体）
+        assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
+        val m = decodeManifestOf(backend, pass)
+        assertTrue("A 消费 filler 后压实: ${m.shards}", m.shards.isEmpty())
+        val k2 = m.latestSnapshots.single()
+        assertTrue(
+            "新快照含 t2",
+            t2.id in String(CryptoEngine.decrypt(backend.get("$ROOT/$k2")!!.bytes, pass), Charsets.UTF_8),
+        )
+
+        // B 下一个会话：只从新快照拿到完整数据、放弃集合被裁剪、警告清除
+        var opsGets = 0
+        val counting = object : SyncBackend by backend {
+            override suspend fun get(path: String): FileWithEtag? {
+                if (path.startsWith("$ROOT/ops/")) opsGets++
+                return backend.get(path)
+            }
+        }
+        val crossEngine = SyncEngine(dbB, { counting }, passStore, "dev-b", settings = dbB.settingDao())
+        assertEquals(SyncEngine.SyncResult.Success, crossEngine.sync())
+        assertEquals("只从新快照回填（ops 零 GET）", 0, opsGets)
+        assertNotNull("t2 经新快照回填", dbB.transactionDao().getById(t2.id))
+        assertEquals("放弃集合随离开清单裁剪", emptySet<String>(), readAbandonedOf(dbB))
+        assertNull("警告清除", crossEngine.syncState.value.notice)
+        assertTrue("B 的 seen 含新快照", readSeenOf(dbB).contains(k2))
         dbB.close()
     }
 }
