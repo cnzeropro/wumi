@@ -17,8 +17,8 @@ android {
         applicationId = "org.zero.wumi"
         minSdk = 35
         targetSdk = 36
-        versionCode = 4
-        versionName = "0.3.0-dev"
+        versionCode = 5
+        versionName = "0.4.0-dev"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     buildTypes {
