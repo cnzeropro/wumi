@@ -5,7 +5,8 @@ package org.zero.wumi.sync.engine
  * 供设置页与 [org.zero.wumi.data.backup.BackupManager] 引用而不依赖引擎重类。
  *
  * 均为设备本地态：不入备份/导出（BackupManager 的本机态键过滤）。断开同步或换仓库时由
- * 设置页清除 **consumedShards/seenSnapshots 两键**（上一个仓库的消费进度对新仓库没有意义）；
+ * 设置页清除 **consumedShards/seenSnapshots/unreadableFailures/abandonedFiles 四键**（上一
+ * 个仓库的消费进度与文件可读性记录对新仓库没有意义，坏文件重连后至多重新计 3 次即放弃）；
  * 两个例外保留——[KEY_RECONCILE_PENDING] 是对云端仓库的义务，与本地数据、与是否仍连着它
  * 无关，履行完毕自行解除；[KEY_PUSH_SEQ] 是设备级单调计数，**永不回退清除**（spec §1.2、
  * §1.7）：清掉后重连从头计数，片名唯一性就只剩随机后缀在兜底，而分片是裸 PUT——同名即
@@ -34,3 +35,18 @@ const val KEY_PUSH_SEQ = "pushSeq"
  * 与是否仍连着它无关）；义务未了时即使 outbox 为空也会在回前台触发点排期一次同步。
  */
 const val KEY_RECONCILE_PENDING = "reconcilePending"
+
+/**
+ * 不可读文件的失败会话数表（JSON 对象 `Map<String, Int>`，仓内相对路径 → 次数，spec §4）：
+ * 同一文件每会话至多计一次，达到 [SyncEngine.MAX_READ_FAILURES] 移入 [KEY_ABANDONED_FILES]
+ * 并从本表删除；读取成功（曾失败后恢复可读）即清掉该键。断开同步/换仓库时清除——重连后
+ * 至多重新计 3 次的代价可忽略；恢复备份时保留（描述云端文件的可读性，与本地数据无关）。
+ */
+const val KEY_UNREADABLE_FAILURES = "unreadableFailures"
+
+/**
+ * 已放弃的不可读文件集合（JSON 数组 `List<String>`，仓内相对路径，spec §4）：不再拉取、
+ * 不登记进清单、不阻塞压实、不计入「未能登记的孤儿」。文件离开已确认清单与目录列表后
+ * 被裁剪移除，日后若被重新登记会重新纳入拉取。生命周期同 [KEY_UNREADABLE_FAILURES]。
+ */
+const val KEY_ABANDONED_FILES = "abandonedFiles"

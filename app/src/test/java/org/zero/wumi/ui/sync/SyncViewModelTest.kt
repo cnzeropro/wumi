@@ -33,10 +33,12 @@ import org.zero.wumi.di.KEY_SYNC_USER
 import org.zero.wumi.sync.backend.Fault
 import org.zero.wumi.sync.backend.InMemoryWebDav
 import org.zero.wumi.sync.crypto.PassStore
+import org.zero.wumi.sync.engine.KEY_ABANDONED_FILES
 import org.zero.wumi.sync.engine.KEY_CONSUMED_SHARDS
 import org.zero.wumi.sync.engine.KEY_PUSH_SEQ
 import org.zero.wumi.sync.engine.KEY_RECONCILE_PENDING
 import org.zero.wumi.sync.engine.KEY_SEEN_SNAPSHOTS
+import org.zero.wumi.sync.engine.KEY_UNREADABLE_FAILURES
 import org.zero.wumi.sync.engine.SyncEngine
 
 /**
@@ -158,11 +160,14 @@ class SyncViewModelTest {
         vm.saveAndTest().join()
         assertEquals("连接成功", nextMessage()) // 先消费保存时的提示，避免断言吃到旧消息
         db.settingDao().put(SettingEntity(KEY_LAST_SYNC_AT, "123"))
-        // 本机进度态四键（v0.4）：三键断开时清除（重连同一仓库会全量重拉对齐，进度留着只会误导）
+        // 本机进度态（v0.4）：consumedShards/seenSnapshots 与不可读文件两键（§4）断开时清除；
+        // pushSeq 与义务键例外保留
         db.settingDao().put(SettingEntity(KEY_CONSUMED_SHARDS, """["ops/0001-a-1234.json.enc"]"""))
         db.settingDao().put(SettingEntity(KEY_SEEN_SNAPSHOTS, """["snapshots/snap-1-a-1234.json.enc"]"""))
         db.settingDao().put(SettingEntity(KEY_PUSH_SEQ, "3"))
         db.settingDao().put(SettingEntity(KEY_RECONCILE_PENDING, "true"))
+        db.settingDao().put(SettingEntity(KEY_UNREADABLE_FAILURES, """{"ops/0002-b-bad.json.enc":2}"""))
+        db.settingDao().put(SettingEntity(KEY_ABANDONED_FILES, """["ops/0002-b-bad.json.enc"]"""))
 
         vm.disconnect().join()
         assertNull(db.settingDao().get(KEY_SYNC_URL))
@@ -171,6 +176,8 @@ class SyncViewModelTest {
         assertNull(db.settingDao().get(KEY_LAST_SYNC_AT))
         assertNull(db.settingDao().get(KEY_CONSUMED_SHARDS))
         assertNull(db.settingDao().get(KEY_SEEN_SNAPSHOTS))
+        assertNull("不可读计数随断开清除（重连后重新计数）", db.settingDao().get(KEY_UNREADABLE_FAILURES))
+        assertNull("放弃集合随断开清除", db.settingDao().get(KEY_ABANDONED_FILES))
         // pushSeq 是设备级单调计数（A0）：断开/换仓库均保留——清掉后重连从头计数，
         // 片名唯一性就只剩随机后缀在兜底（spec §1.2、§1.7）
         assertEquals("单调计数保留", "3", db.settingDao().get(KEY_PUSH_SEQ))
@@ -224,14 +231,18 @@ class SyncViewModelTest {
         db.settingDao().put(SettingEntity(KEY_SEEN_SNAPSHOTS, """["snapshots/snap-1-a-1234.json.enc"]"""))
         db.settingDao().put(SettingEntity(KEY_PUSH_SEQ, "3"))
         db.settingDao().put(SettingEntity(KEY_RECONCILE_PENDING, "true"))
+        db.settingDao().put(SettingEntity(KEY_UNREADABLE_FAILURES, """{"ops/0002-b-bad.json.enc":2}"""))
+        db.settingDao().put(SettingEntity(KEY_ABANDONED_FILES, """["ops/0002-b-bad.json.enc"]"""))
 
-        // 换仓库：上一个仓库的消费进度对新仓库没有意义，与断开对齐清除；义务键保留
+        // 换仓库：上一个仓库的消费进度对新仓库没有意义，与断开对齐清除；义务键与 pushSeq 保留
         vm.update { it.copy(url = "https://other.example.com/dav/") }
         vm.saveAndTest().join()
 
         assertNull(db.settingDao().get(KEY_LAST_SYNC_AT))
         assertNull(db.settingDao().get(KEY_CONSUMED_SHARDS))
         assertNull(db.settingDao().get(KEY_SEEN_SNAPSHOTS))
+        assertNull("不可读计数随换库清除", db.settingDao().get(KEY_UNREADABLE_FAILURES))
+        assertNull("放弃集合随换库清除", db.settingDao().get(KEY_ABANDONED_FILES))
         // pushSeq 换仓库同样保留（设备级单调计数，与连着哪个仓库无关）
         assertEquals("单调计数保留", "3", db.settingDao().get(KEY_PUSH_SEQ))
         assertEquals("义务键保留（是对云端仓库的义务，与换库无关）", "true", db.settingDao().get(KEY_RECONCILE_PENDING))
@@ -248,6 +259,8 @@ class SyncViewModelTest {
         db.settingDao().put(SettingEntity(KEY_SEEN_SNAPSHOTS, """["snapshots/snap-1-a-1234.json.enc"]"""))
         db.settingDao().put(SettingEntity(KEY_PUSH_SEQ, "3"))
         db.settingDao().put(SettingEntity(KEY_RECONCILE_PENDING, "true"))
+        db.settingDao().put(SettingEntity(KEY_UNREADABLE_FAILURES, """{"ops/0002-b-bad.json.enc":2}"""))
+        db.settingDao().put(SettingEntity(KEY_ABANDONED_FILES, """["ops/0002-b-bad.json.enc"]"""))
 
         // 同一仓库重复保存（如只改应用密码）：本机进度态一键都不清
         vm.saveAndTest().join()
@@ -257,6 +270,8 @@ class SyncViewModelTest {
         assertEquals("""["snapshots/snap-1-a-1234.json.enc"]""", db.settingDao().get(KEY_SEEN_SNAPSHOTS))
         assertEquals("3", db.settingDao().get(KEY_PUSH_SEQ))
         assertEquals("true", db.settingDao().get(KEY_RECONCILE_PENDING))
+        assertEquals("""{"ops/0002-b-bad.json.enc":2}""", db.settingDao().get(KEY_UNREADABLE_FAILURES))
+        assertEquals("""["ops/0002-b-bad.json.enc"]""", db.settingDao().get(KEY_ABANDONED_FILES))
     }
 
     @Test

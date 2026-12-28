@@ -17,10 +17,12 @@ import org.zero.wumi.data.local.entity.SettingEntity
 import org.zero.wumi.data.local.entity.TransactionEntity
 import org.zero.wumi.di.KEY_SYNC_DAV_PASS
 import org.zero.wumi.sync.crypto.AndroidPassStore
+import org.zero.wumi.sync.engine.KEY_ABANDONED_FILES
 import org.zero.wumi.sync.engine.KEY_CONSUMED_SHARDS
 import org.zero.wumi.sync.engine.KEY_PUSH_SEQ
 import org.zero.wumi.sync.engine.KEY_RECONCILE_PENDING
 import org.zero.wumi.sync.engine.KEY_SEEN_SNAPSHOTS
+import org.zero.wumi.sync.engine.KEY_UNREADABLE_FAILURES
 import org.zero.wumi.time.KEY_CLOCK_OFFSET_MS
 import java.io.File
 import java.time.LocalDateTime
@@ -38,7 +40,9 @@ private const val DEVICE_ID_SETTING_KEY = "deviceId"
  *   （passCheck/passStoreSalt 是加密口令的离线验证材料）；
  * - `clockOffsetMs`：本机钟相对服务器钟的对时偏移（v0.4），随备份走会让本机偏移错套他机时钟；
  * - 同步进度态四键（v0.4 manifest v2）：`consumedShards`/`seenSnapshots`/`pushSeq`/
- *   `reconcilePending`。
+ *   `reconcilePending`；
+ * - 不可读文件两键（v0.4 spec §4）：`unreadableFailures`/`abandonedFiles`——描述云端文件的
+ *   可读性，与本地数据无关，恢复时保留。
  *
  * **唯一例外**：`consumedShards`/`seenSnapshots` 描述「本机数据相对同步线的消费进度」，
  * 属于本机数据的一部分而非独立于数据的设备属性——不入备份（数据与进度必须同源），
@@ -61,6 +65,9 @@ private val DEVICE_LOCAL_SETTINGS_KEYS = setOf(
     KEY_SEEN_SNAPSHOTS,
     KEY_PUSH_SEQ,
     KEY_RECONCILE_PENDING,
+    // 不可读文件的失败计数与放弃（v0.4 spec §4）：描述云端文件的可读性，恢复时保留
+    KEY_UNREADABLE_FAILURES,
+    KEY_ABANDONED_FILES,
 )
 
 /**

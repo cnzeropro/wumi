@@ -23,10 +23,12 @@ import org.zero.wumi.data.local.entity.SettingEntity
 import org.zero.wumi.di.KEY_LAST_SYNC_AT
 import org.zero.wumi.di.KEY_SYNC_DAV_PASS
 import org.zero.wumi.sync.crypto.AndroidPassStore
+import org.zero.wumi.sync.engine.KEY_ABANDONED_FILES
 import org.zero.wumi.sync.engine.KEY_CONSUMED_SHARDS
 import org.zero.wumi.sync.engine.KEY_PUSH_SEQ
 import org.zero.wumi.sync.engine.KEY_RECONCILE_PENDING
 import org.zero.wumi.sync.engine.KEY_SEEN_SNAPSHOTS
+import org.zero.wumi.sync.engine.KEY_UNREADABLE_FAILURES
 import org.zero.wumi.time.KEY_CLOCK_OFFSET_MS
 import org.zero.wumi.util.uuid7
 import java.io.File
@@ -179,6 +181,8 @@ class BackupManagerTest {
         db.settingDao().put(SettingEntity(KEY_SEEN_SNAPSHOTS, """["snapshots/snap-1-a-1234.json.enc"]"""))
         db.settingDao().put(SettingEntity(KEY_PUSH_SEQ, "7"))
         db.settingDao().put(SettingEntity(KEY_RECONCILE_PENDING, "true"))
+        db.settingDao().put(SettingEntity(KEY_UNREADABLE_FAILURES, """{"ops/0002-b-bad.json.enc":2}"""))   // v0.4 不可读文件（§4）
+        db.settingDao().put(SettingEntity(KEY_ABANDONED_FILES, """["ops/0002-b-bad.json.enc"]"""))
         db.settingDao().put(SettingEntity(KEY_LAST_SYNC_AT, "1700000000000"))   // 业务键（对照组）
 
         val text = mgr.backupNow().readText()
@@ -193,6 +197,8 @@ class BackupManagerTest {
         assertFalse(text.contains("\"seenSnapshots\""))
         assertFalse(text.contains("\"pushSeq\""))
         assertFalse(text.contains("\"reconcilePending\""))
+        assertFalse(text.contains("\"unreadableFailures\""))
+        assertFalse(text.contains("\"abandonedFiles\""))
         assertFalse(text.contains("dev-local-id"))
         assertFalse(text.contains("dav-app-pass"))
         assertFalse(text.contains("enc-blob"))
@@ -212,6 +218,8 @@ class BackupManagerTest {
         db.settingDao().put(SettingEntity(KEY_PUSH_SEQ, "7"))
         db.settingDao().put(SettingEntity(KEY_RECONCILE_PENDING, "true"))
         db.settingDao().put(SettingEntity(KEY_CLOCK_OFFSET_MS, "987654321"))
+        db.settingDao().put(SettingEntity(KEY_UNREADABLE_FAILURES, """{"ops/0002-b-bad.json.enc":2}"""))
+        db.settingDao().put(SettingEntity(KEY_ABANDONED_FILES, """["ops/0002-b-bad.json.enc"]"""))
 
         val f = mgr.backupNow()
         mgr.restoreFrom(f)
@@ -222,6 +230,9 @@ class BackupManagerTest {
         assertEquals("7", db.settingDao().get(KEY_PUSH_SEQ))
         assertEquals("true", db.settingDao().get(KEY_RECONCILE_PENDING))
         assertEquals("987654321", db.settingDao().get(KEY_CLOCK_OFFSET_MS))
+        // 不可读文件两键保留（§4：描述云端文件的可读性，与本地数据无关）
+        assertEquals("""{"ops/0002-b-bad.json.enc":2}""", db.settingDao().get(KEY_UNREADABLE_FAILURES))
+        assertEquals("""["ops/0002-b-bad.json.enc"]""", db.settingDao().get(KEY_ABANDONED_FILES))
     }
 
     @Test

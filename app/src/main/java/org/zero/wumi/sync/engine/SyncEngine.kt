@@ -19,14 +19,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.long
 import org.zero.wumi.data.local.WumiDatabase
 import org.zero.wumi.data.local.dao.SettingDao
+import org.zero.wumi.data.local.entity.AccountEntity
+import org.zero.wumi.data.local.entity.CategoryEntity
+import org.zero.wumi.data.local.entity.CurrencyEntity
 import org.zero.wumi.data.local.entity.OutboxEntity
 import org.zero.wumi.data.local.entity.SettingEntity
 import org.zero.wumi.data.local.entity.SyncMeta
+import org.zero.wumi.data.local.entity.TransactionEntity
 import org.zero.wumi.di.ApplicationScope
 import org.zero.wumi.di.DeviceId
 import org.zero.wumi.di.KEY_LAST_SYNC_AT
@@ -109,9 +110,11 @@ private class SamplingBackend(private val inner: SyncBackend) : SyncBackend by i
  * ② 读到清单 → 解码 → `repoVersion < 2` 门禁（旧格式明确拒绝，不做迁移）→ passCheck 口令闸；
  * ③ 对账（仅负有义务时，见 [KEY_RECONCILE_PENDING]）：列 ops/ 与 snapshots/ 目录，清单之外
  *   的文件 = 可能被本机盲写抹掉的登记，重新登记回清单；
- * ④ 拉取合并：清单片 ∪ 对账孤儿 − 本机已见集合（排除本会话自己刚推的片）逐片解密，
- *   同 id 多版本按 (updatedAt, deviceId) 升序 LWW 合并入 Room；解密失败的片不记入已见
- *   （下次同步重试）；合并入库与已见记账同一事务；
+ * ④ 拉取合并：清单片 ∪ 对账孤儿 − 本机已见集合 − 已放弃文件 − 本会话已失败文件（并排除
+ *   本会话自己刚推的片）逐片做「GET → 解密 → 全部实体解码」整片判定，任一步失败即本会话
+ *   读取失败：不应用、不记账、计一次失败（每文件每会话至多一次，累计 [MAX_READ_FAILURES]
+ *   次放弃，spec §4）；全部通过才以已解码实体做同 id 多版本按 (updatedAt, deviceId) 升序
+ *   LWW 合并入 Room——合并入库、已见记账与失败计数同一事务；
  * ⑤ 未注册即广播：devices 不含本机（登记被盲写抹掉、云端清空重建/换仓库）→ 本次会话上传
  *   一份全量快照，本机数据经 LWW 重新进入同步线（见 [runSession] 不变式 4）；
  * ⑥ 推送：outbox 未打包行按 (entityType, recordId) 去重取当前行 → ≤500 条/片唯一名裸 PUT，
@@ -137,9 +140,10 @@ private class SamplingBackend(private val inner: SyncBackend) : SyncBackend by i
  * 边界补充：本地保留全部墓碑（merge 返回 null 时以墓碑行 upsert 落库而非物理删），
  * 使后续到达的更旧活行仍会被本地墓碑压制——30 天物理清理属生产态治理，不在本引擎。
  *
- * 本机进度态（settings 四键，均设备本地、不入备份）：[KEY_CONSUMED_SHARDS] /
+ * 本机进度态（settings 六键，均设备本地、不入备份）：[KEY_CONSUMED_SHARDS] /
  * [KEY_SEEN_SNAPSHOTS]（已消费片/已应用快照的路径集合；恢复备份后由 BackupManager 归零——
- * 数据回滚后进度即假）、[KEY_PUSH_SEQ]（分片命名计数）、[KEY_RECONCILE_PENDING]（对账义务）。
+ * 数据回滚后进度即假）、[KEY_PUSH_SEQ]（分片命名计数）、[KEY_RECONCILE_PENDING]（对账义务）、
+ * [KEY_UNREADABLE_FAILURES] / [KEY_ABANDONED_FILES]（不可读文件的失败计数与放弃集合，spec §4）。
  *
  * @param db 本地库（五 DAO + outbox；合并与 outbox 删除均走库事务）
  * @param backendFactory 后端工厂：每次 sync/testConnection 现场构造 [SyncBackend]
@@ -222,6 +226,12 @@ class SyncEngine(
 
     /** settings 未装配时的 pushSeq 内存镜像。 */
     private var memPushSeq = 0L
+
+    /** settings 未装配时的失败计数表内存镜像。 */
+    private var memUnreadableFailures: Map<String, Int> = emptyMap()
+
+    /** settings 未装配时的放弃集合内存镜像。 */
+    private var memAbandonedFiles: Set<String> = emptySet()
 
     init {
         // 设置页历史写过的 lastSyncAt 异步回填状态（构造不做 I/O）；未装配 scope/settings 时跳过
@@ -403,6 +413,8 @@ class SyncEngine(
         val consumed = loadConsumedShards().toMutableSet()
         val seen = loadSeenSnapshots().toMutableSet()
         var reconcile = loadReconcilePending()
+        // 本会话已读取失败的文件（§4 每文件每会话至多计一次失败）：后续轮的拉取集合排除它们
+        val sessionFailed = mutableSetOf<String>()
 
         for (round in 1..MAX_ROUNDS) {
             val file = backend.get(MANIFEST_PATH)
@@ -443,8 +455,8 @@ class SyncEngine(
             // ③ 对账：仅负有义务时列目录（规范服务器的 Conflict 首初始化不列——见 3e 语义）
             val orphans = if (reconcile) listUnlisted(backend, manifest) else UnlistedFiles(emptyList(), emptyList())
 
-            // ④ 拉取合并（清单 ∪ 孤儿 − 已见 − 本会话自己的新文件）
-            pullAndMerge(backend, pass, manifest, orphans, consumed, seen, newShards, pendingOwnSnapshot)
+            // ④ 拉取合并（清单 ∪ 孤儿 − 已见 − 已放弃 − 本会话已失败 − 本会话自己的新文件）
+            pullAndMerge(backend, pass, manifest, orphans, consumed, seen, newShards, pendingOwnSnapshot, sessionFailed)
 
             // ⑤ 未注册即广播：devices 不含本机 = 本机数据不在同步线的任何保证之内——要么登记
             //    被盲写抹掉（对账义务只挂在盲写者一台，它退网/卸载即无人修复），要么云端目录
@@ -466,21 +478,25 @@ class SyncEngine(
                 latestSnapshots = (manifest.latestSnapshots + accountedSnapshots + listOfNotNull(pendingOwnSnapshot)).distinct(),
                 devices = if (deviceId in manifest.devices) manifest.devices else manifest.devices + (deviceId to clock()),
             )
-            // 未能登记的孤儿 = 既不在本机已见集合、也非本会话自己刚推的文件（解密失败/读取异常）
+            // 未能登记的孤儿 = 既不在本机已见集合、也非本会话自己刚推的文件、也未被放弃
+            // （读取失败/异常；已放弃的坏孤儿视为已了结——§4，对账义务得以解除）
+            val abandoned = loadAbandonedFiles()
             val hasUnregisteredOrphans =
-                orphans.shards.any { it !in consumed && it !in newShards } ||
-                    orphans.snapshots.any { it !in seen && it != pendingOwnSnapshot }
+                orphans.shards.any { it !in consumed && it !in newShards && it !in abandoned } ||
+                    orphans.snapshots.any { it !in seen && it != pendingOwnSnapshot && it !in abandoned }
 
             if (next == manifest) {
                 // 读即确认：清单已含本机全部登记项，直接收尾（含压实——只读设备也能推进）
                 finalizeRegistration(packedSeqs, newShards, pendingOwnSnapshot, consumed, seen, reconcile, hasUnregisteredOrphans)
                 compactIfNeeded(backend, pass, manifest, consumed, seen)
+                trimAbandonedFiles(manifest, orphans)
                 return SyncResult.Success
             }
             when (backend.put(MANIFEST_PATH, encrypt(pass, SyncJson.encodeToString(next)), file.etag)) {
                 is PutResult.Ok -> {
                     finalizeRegistration(packedSeqs, newShards, pendingOwnSnapshot, consumed, seen, reconcile, hasUnregisteredOrphans)
                     compactIfNeeded(backend, pass, next, consumed, seen)
+                    trimAbandonedFiles(next, orphans)
                     return SyncResult.Success
                 }
                 is PutResult.Conflict -> continue // outbox 未删、分片名仍有效 → 下一轮追加登记
@@ -510,10 +526,17 @@ class SyncEngine(
     // ---- ④ 拉取与合并 ----
 
     /**
-     * 拉取合并：待拉取 = 清单片/快照 ∪ 对账孤儿 − 本机已见集合 − 本会话自己刚推的文件
-     * （本地已是最新，回拉纯浪费）。逐片解密收集（损坏片容忍跳过），同 id 多版本升序 LWW
-     * 合并入 Room；**合并入库与已见集合记账同一事务**——解密失败的片不进成功列表，
-     * 不记入 consumedShards，下次同步重试（失败计数与放弃机制属下一任务）。
+     * 拉取合并（spec §4 不可读文件）：待拉取 = 清单片/快照 ∪ 对账孤儿 − 本机已见集合 −
+     * 本会话自己刚推的文件（本地已是最新，回拉纯浪费）− 已放弃的文件 − 本会话已失败的文件。
+     *
+     * **整片判定**：对每个待拉文件「GET → 解密 → 全部实体 payload 解码」三步任一失败即该文件
+     * 本会话读取失败——不应用、不记账（部分应用会让半片数据入库后该片被记为已消费，剩余
+     * 实体永不再来）；三步全过才进合并，且合并直接使用已解码结果（避免二次解码）。
+     *
+     * **失败计数与放弃**（每文件每会话至多一次，[sessionFailed] 跨轮排除重试）：失败计数 +1，
+     * 达 [MAX_READ_FAILURES] 移入放弃集合并从计数表删除；读取成功的文件若在计数表里则清掉。
+     * 计数与放弃的持久化与合并入库同一事务——它们是拉取阶段的事实，与会话最终成败无关。
+     * IOException（网络层）照旧向上传播使会话失败，**不计**失败。
      */
     private suspend fun pullAndMerge(
         backend: SyncBackend,
@@ -524,49 +547,56 @@ class SyncEngine(
         seen: MutableSet<String>,
         ownShards: List<String>,
         ownSnapshot: String?,
+        sessionFailed: MutableSet<String>,
     ) {
+        val abandoned = loadAbandonedFiles().toMutableSet()
         val own = ownShards.toHashSet() + listOfNotNull(ownSnapshot)
-        val wantSnapshots = (manifest.latestSnapshots + orphans.snapshots).filter { it !in seen && it !in own }
-        val wantShards = (manifest.shards + orphans.shards).filter { it !in consumed && it !in own }
+        val wantSnapshots = (manifest.latestSnapshots + orphans.snapshots)
+            .filter { it !in seen && it !in own && it !in abandoned && it !in sessionFailed }
+        val wantShards = (manifest.shards + orphans.shards)
+            .filter { it !in consumed && it !in own && it !in abandoned && it !in sessionFailed }
         if (wantSnapshots.isEmpty() && wantShards.isEmpty()) return
 
-        val collected = mutableListOf<OpEntity>()
+        val failed = mutableListOf<String>()
+        val pulled = PulledEntities()
         val appliedSnapshots = mutableListOf<String>()
         val appliedShards = mutableListOf<String>()
         for (relative in wantSnapshots) {
-            val file = backend.get("$ROOT/$relative") ?: continue
-            orNull { decodeSnapshot(pass, file.bytes) }?.let {
-                collected += it.entities
+            val file = readCloudFile(backend, pass, relative) { p, b -> decodeSnapshot(p, b).entities }
+            if (file == null) failed += relative
+            else {
+                pulled.addAll(file)
                 appliedSnapshots += relative
             }
         }
         for (relative in wantShards) {
-            val file = backend.get("$ROOT/$relative") ?: continue
-            orNull { decodeOps(pass, file.bytes) }?.let {
-                collected += it.entities
+            val file = readCloudFile(backend, pass, relative) { p, b -> decodeOps(p, b).entities }
+            if (file == null) failed += relative
+            else {
+                pulled.addAll(file)
                 appliedShards += relative
             }
         }
+        sessionFailed += failed
 
+        val failures = loadUnreadableFailures()
+        var failuresChanged = false
+        var abandonedChanged = false
         db.withTransaction {
-            collected.filter { it.table == TABLE_ACCOUNT }.mergeInto(
+            pulled.accounts.mergeInto(
                 fetch = { db.accountDao().getById(it) },
-                decode = ::accountFromJson,
                 write = { db.accountDao().upsert(it) },
             )
-            collected.filter { it.table == TABLE_CATEGORY }.mergeInto(
+            pulled.categories.mergeInto(
                 fetch = { db.categoryDao().getById(it) },
-                decode = ::categoryFromJson,
                 write = { db.categoryDao().upsert(it) },
             )
-            collected.filter { it.table == TABLE_TRANSACTION }.mergeInto(
+            pulled.transactions.mergeInto(
                 fetch = { db.transactionDao().getById(it) },
-                decode = ::transactionFromJson,
                 write = { db.transactionDao().insert(it) },
             )
-            collected.filter { it.table == TABLE_CURRENCY }.mergeInto(
+            pulled.currencies.mergeInto(
                 fetch = { db.currencyDao().getByCodeAny(it) },
-                decode = ::currencyFromJson,
                 write = { db.currencyDao().upsertAll(listOf(it)) },
             )
             if (appliedShards.isNotEmpty()) {
@@ -577,27 +607,94 @@ class SyncEngine(
                 seen += appliedSnapshots
                 persistSeenSnapshots(seen)
             }
+            // 失败计数与放弃：拉取事务内持久化（IOException 到不了这里，天然不计）
+            for (f in failed) {
+                val next = (failures[f] ?: 0) + 1
+                if (next >= MAX_READ_FAILURES) {
+                    failures.remove(f)
+                    if (abandoned.add(f)) abandonedChanged = true
+                } else {
+                    failures[f] = next
+                }
+                failuresChanged = true
+            }
+            val succeeded = appliedSnapshots + appliedShards
+            if (succeeded.isNotEmpty() && failures.keys.removeAll(succeeded.toSet())) {
+                failuresChanged = true // 读取成功的文件清掉旧计数（曾失败后恢复可读）
+            }
+            if (failuresChanged) persistUnreadableFailures(failures)
+            if (abandonedChanged) persistAbandonedFiles(abandoned)
+        }
+    }
+
+    /** 单文件整片判定的产物：全部实体解码成功后的分类装载（直接供合并，避免二次解码）。 */
+    private class PulledEntities {
+        val accounts = mutableListOf<AccountEntity>()
+        val categories = mutableListOf<CategoryEntity>()
+        val transactions = mutableListOf<TransactionEntity>()
+        val currencies = mutableListOf<CurrencyEntity>()
+
+        /** 解码一个实体装入对应表；未知表跳过（前向兼容，与推送侧 currentOp 同口径）。 */
+        fun add(op: OpEntity) {
+            when (op.table) {
+                TABLE_ACCOUNT -> accounts += accountFromJson(op.payload)
+                TABLE_CATEGORY -> categories += categoryFromJson(op.payload)
+                TABLE_TRANSACTION -> transactions += transactionFromJson(op.payload)
+                TABLE_CURRENCY -> currencies += currencyFromJson(op.payload)
+                else -> Unit
+            }
+        }
+
+        fun addAll(other: PulledEntities) {
+            accounts += other.accounts
+            categories += other.categories
+            transactions += other.transactions
+            currencies += other.currencies
         }
     }
 
     /**
-     * 同 id 多版本按 (updatedAt, deviceId) 升序回放（升序铁律——消灭边界 (a) 顺序依赖与
-     * (c) 链环）；merge 返回 null 表示远端墓碑胜出，改以墓碑行本身继续回放并落库
-     * （保持墓碑可见性，压制后续到达的更旧活行）。终态与本地原行相同则免写。
+     * 读取并整片判定一个云端文件（§4）：GET → 解密 → JSON 解码 → 逐实体 payload 解码，
+     * 任一步失败返回 null（本会话读取失败）。IOException 向上传播（网络层失败使会话失败，
+     * 不计失败）。实体解码用与合并侧同一组 `*FromJson`——「可读」的判定口径即「能进合并」
+     * 的口径，也是为日后字段演进留出的余地：旧版本 App 读到新格式分片只是「暂时读不了」。
      */
-    private suspend fun <T : SyncMeta> List<OpEntity>.mergeInto(
+    private suspend fun readCloudFile(
+        backend: SyncBackend,
+        pass: CharArray,
+        relative: String,
+        decodeEntities: (CharArray, ByteArray) -> List<OpEntity>,
+    ): PulledEntities? {
+        val file = backend.get("$ROOT/$relative") ?: return null
+        val entities = orNull { decodeEntities(pass, file.bytes) } ?: return null
+        val pulled = PulledEntities()
+        for (op in entities) {
+            try {
+                pulled.add(op)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return null // 整片判定：任一实体无法解码 → 整片不可读，不做部分应用
+            }
+        }
+        return pulled
+    }
+
+    /**
+     * 同 id 多版本按 (updatedAt, deviceId) 升序回放（升序铁律——消灭边界 (a) 顺序依赖与
+     * (c) 链环）；输入为整片判定阶段已解码的实体。merge 返回 null 表示远端墓碑胜出，
+     * 改以墓碑行本身继续回放并落库（保持墓碑可见性，压制后续到达的更旧活行）。
+     * 终态与本地原行相同则免写。
+     */
+    private suspend fun <T : SyncMeta> List<T>.mergeInto(
         fetch: suspend (String) -> T?,
-        decode: (JsonObject) -> T,
         write: suspend (T) -> Unit,
     ) {
         for ((id, versions) in groupBy { it.id }) {
-            val sorted = versions.sortedWith(
-                compareBy({ it.payload.updatedAtOf() }, { it.payload.deviceIdOf() }),
-            )
+            val sorted = versions.sortedWith(compareBy({ it.updatedAt }, { it.deviceId }))
             val original = fetch(id)
             var state = original
-            for (op in sorted) {
-                val remote = decode(op.payload)
+            for (remote in sorted) {
                 state = MergeEngine.merge(state, remote) ?: remote
             }
             if (state != null && state != original) write(state)
@@ -706,9 +803,11 @@ class SyncEngine(
      * （每次解密都是 210k 迭代的 PBKDF2）；真正超阈值后仍走完整的重读周期。
      *
      * 前置三条（重读后逐一检查，任一不成立本轮放弃）：片数超限、**清单内分片本机已全部
-     * 消费**、**清单内快照本机已全部应用**——快照维度与分片并列（spec §1.6）：新设备遇到
-     * 坏掉/缺失的清单快照时快照被静默跳过、分片照常消费，此时若放行压实，会用**不完整**
-     * 的本地全量压实，旧快照与分片被移出清单后，那部分数据对新设备永久不可见。
+     * 消费或放弃**、**清单内快照本机已全部应用或放弃**——快照维度与分片并列（spec §1.6）：
+     * 新设备遇到坏掉/缺失的清单快照时快照被静默跳过、分片照常消费，此时若放行压实，会用
+     * **不完整**的本地全量压实，旧快照与分片被移出清单后，那部分数据对新设备永久不可见。
+     * 已放弃的文件视为已了结（spec §4）：它的数据对所有设备同样不可读，压实不会多丢任何
+     * 东西；不放弃则任何一件坏文件都会卡住所有设备的压实。
      *
      * 成功后本地 consumedShards 清空、seenSnapshots 重置为新快照（新快照即本机全量，
      * 无需再拉）；其他设备看到清单变化拉新快照，旧已见记录因不在新清单里自然失效。
@@ -724,12 +823,14 @@ class SyncEngine(
     ) {
         try {
             if (known.shards.size <= KEEP_SHARDS) return // 快速路径：会话内已见清单远未达阈值
+            val abandoned = loadAbandonedFiles()
             repeat(COMPACT_ATTEMPTS) {
                 val file = backend.get(MANIFEST_PATH) ?: return
                 val manifest = decodeManifest(pass, file.bytes)
                 if (manifest.shards.size <= KEEP_SHARDS) return
-                if (!consumed.containsAll(manifest.shards)) return
-                if (!seen.containsAll(manifest.latestSnapshots)) return // 前置三条之一：快照已应用
+                // 已放弃的文件视为已了结（§4）：不阻塞压实（见 KDoc 前置段）
+                if (!manifest.shards.all { it in consumed || it in abandoned }) return
+                if (!manifest.latestSnapshots.all { it in seen || it in abandoned }) return
                 val newSnap = putSnapshot(backend, pass, collectSnapshotEntities())
                 val next = manifest.copy(shards = emptyList(), latestSnapshots = listOf(newSnap))
                 when (backend.put(MANIFEST_PATH, encrypt(pass, SyncJson.encodeToString(next)), file.etag)) {
@@ -797,6 +898,56 @@ class SyncEngine(
         settings?.put(SettingEntity(KEY_RECONCILE_PENDING, value.toString()))
     }
 
+    // ---- 不可读文件的失败计数与放弃（spec §4） ----
+
+    /** 失败计数表：settings 读库（损坏值视同空表，代价只是重新计数）；未装配用内存镜像。 */
+    private suspend fun loadUnreadableFailures(): MutableMap<String, Int> =
+        settings?.get(KEY_UNREADABLE_FAILURES)
+            ?.let { runCatching { SyncJson.decodeFromString<Map<String, Int>>(it) }.getOrNull() }
+            ?.toMutableMap()
+            ?: memUnreadableFailures.toMutableMap()
+
+    private suspend fun persistUnreadableFailures(value: Map<String, Int>) {
+        if (settings != null) {
+            // 空表删键（缺失即空表），与进度键「无记录 = 空集」的口径一致；
+            // 依键排序落盘保证字节稳定，但必须转普通 Map——SortedMap 实现类（TreeMap）
+            // 无对应 serializer，直接编码会抛 SerializationException
+            if (value.isEmpty()) settings.delete(KEY_UNREADABLE_FAILURES)
+            else settings.put(
+                SettingEntity(KEY_UNREADABLE_FAILURES, SyncJson.encodeToString(value.entries.sortedBy { it.key }.associate { it.toPair() })),
+            )
+        } else {
+            memUnreadableFailures = value
+        }
+    }
+
+    /** 放弃集合：同 [loadConsumedShards] 的退化口径。 */
+    private suspend fun loadAbandonedFiles(): Set<String> =
+        settings?.get(KEY_ABANDONED_FILES)?.let { runCatching { SyncJson.decodeFromString<List<String>>(it) }.getOrNull()?.toSet() }
+            ?: memAbandonedFiles
+
+    private suspend fun persistAbandonedFiles(value: Set<String>) {
+        if (settings != null) {
+            if (value.isEmpty()) settings.delete(KEY_ABANDONED_FILES)
+            else settings.put(SettingEntity(KEY_ABANDONED_FILES, SyncJson.encodeToString(value.sorted())))
+        } else {
+            memAbandonedFiles = value
+        }
+    }
+
+    /**
+     * 收尾裁剪放弃集合（§4）：只保留「仍在已确认清单或本轮对账孤儿里」的文件——离开清单
+     * 与目录列表的放弃文件移除，日后若被重新登记/重新上传会重新纳入拉取（数据幂等，重新
+     * 计 3 次失败再放弃）。放在两个 Success 出口（读即确认 / CAS 成功）的压实之后调用。
+     */
+    private suspend fun trimAbandonedFiles(confirmed: Manifest, orphans: UnlistedFiles) {
+        val abandoned = loadAbandonedFiles()
+        if (abandoned.isEmpty()) return
+        val anchored = (confirmed.shards + confirmed.latestSnapshots + orphans.shards + orphans.snapshots).toSet()
+        val trimmed = abandoned.filterTo(mutableSetOf()) { it in anchored }
+        if (trimmed.size != abandoned.size) persistAbandonedFiles(trimmed)
+    }
+
     // ---- 快照与工具 ----
 
     /** 全表全量（含墓碑）转 [OpEntity]。 */
@@ -836,10 +987,6 @@ class SyncEngine(
      */
     private fun passCheckOf(pass: CharArray): String =
         Base64.getEncoder().encodeToString(CryptoEngine.passCheckValue(pass, PASS_CHECK_SALT))
-
-    private fun JsonObject.updatedAtOf(): Long = getValue("updatedAt").jsonPrimitive.long
-
-    private fun JsonObject.deviceIdOf(): String = getValue("deviceId").jsonPrimitive.content
 
     /** 损坏容忍执行：分片级解码失败（GCM/JSON）返回 null 由调用方跳过；取消属控制流须放行。 */
     private inline fun <T> orNull(block: () -> T): T? = try {
@@ -897,6 +1044,9 @@ class SyncEngine(
 
         /** manifest 乐观锁重试轮数上限（spec §3.2⑤ 防活锁）。 */
         private const val MAX_ROUNDS = 3
+
+        /** 同一文件累计失败会话数达到该值即放弃，不再拉取（spec §4）。 */
+        const val MAX_READ_FAILURES = 3
 
         /** ops 分片容量上限（spec §3.1 ≤500 条/片）。 */
         private const val SHARD_MAX_ENTITIES = 500
