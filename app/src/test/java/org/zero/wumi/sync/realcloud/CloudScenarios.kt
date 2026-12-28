@@ -15,6 +15,7 @@ import org.zero.wumi.sync.backend.SyncBackend
 import org.zero.wumi.sync.crypto.PassStore
 import org.zero.wumi.sync.engine.FakePassStore
 import org.zero.wumi.sync.engine.SyncEngine
+import org.zero.wumi.sync.engine.SyncEngine.Companion.KEEP_SHARDS
 import org.zero.wumi.sync.engine.SyncEngine.Companion.MANIFEST_PATH
 import org.zero.wumi.sync.engine.decodeManifestOf
 
@@ -186,6 +187,8 @@ data class R2Outcome(
     val createOnlyPut: String,
     val bSession: String,
     val cSession: String,
+    /** 应被全新设备看到的记录数 = A、B 两台记录 id 的并集大小（双方合并后各自行数互相包含，不能相加）。 */
+    val expectedTxCount: Int,
     val cTxCount: Int,
     val cAccountCount: Int,
     val cSeesA: Boolean,
@@ -211,18 +214,20 @@ suspend fun scenarioR2(env: CloudEnv): R2Outcome {
         val cIds = c.txIds()
         val createOnly = probe.createOnlyResult ?: "n/a"
 
+        val distinctTx = (a.txIds() + b.txIds()).size
         val out = R2Outcome(
             createOnlyPut = createOnly,
             bSession = resultLabel(bSession),
             cSession = resultLabel(cSession),
+            expectedTxCount = distinctTx,
             cTxCount = c.txCount(),
             cAccountCount = c.accountCount(),
             cSeesA = aTx in cIds,
             cSeesB = bTx in cIds,
             summary = "R2 concurrent first-init (blind write after A finished): createOnlyPut=$createOnly " +
                 "(Ok=server overwrites existing, Conflict=spec create-only), bSession=${resultLabel(bSession)}, " +
-                "cSession=${resultLabel(cSession)}, cTx=${c.txCount()}, cAccounts=${c.accountCount()}, " +
-                "cSeesA=${aTx in cIds}, cSeesB=${bTx in cIds}",
+                "cSession=${resultLabel(cSession)}, cTx=${c.txCount()} (expected $distinctTx), " +
+                "cAccounts=${c.accountCount()}, cSeesA=${aTx in cIds}, cSeesB=${bTx in cIds}",
         )
         println(out.summary)
         return out
@@ -238,6 +243,8 @@ suspend fun scenarioR2(env: CloudEnv): R2Outcome {
 /** R3 观测结果。 */
 data class R3Outcome(
     val sessionsOk: Int,
+    /** 跨过阈值那一次会话（第 11 片登记后）结束时的清单分片数——压实成立即为 0。 */
+    val shardsAtThresholdCrossing: Int,
     val shardsAfter: Int,
     val snapshotsAfter: Int,
     val freshDeviceTxCount: Int,
@@ -245,28 +252,37 @@ data class R3Outcome(
     val summary: String,
 )
 
-/** R3：12 个「改动 + 同步」会话（登记第 12 片超 KEEP_SHARDS=10 触发压实）→ 清单 shards 清空、只剩一个快照。 */
+/**
+ * R3：12 个「改动 + 同步」会话。压实条件是清单分片数**超过** KEEP_SHARDS=10——第 11 个会话
+ * 登记第 11 片后立即压实（分片清零、只剩新快照），第 12 个会话再登记 1 片。所以终态是
+ * 「阈值处清零 → 其后 1 片 + 1 个快照」，全新设备经快照与余片看到全部 12 笔。
+ */
 suspend fun scenarioR3(env: CloudEnv): R3Outcome {
     val a = device("r3-dev-a", env)
     val c = device("r3-dev-c", env)
     try {
         var ok = 0
-        repeat(12) { i ->
+        var shardsAtThreshold = -1
+        val threshold = KEEP_SHARDS + 1
+        repeat(threshold + 1) { i ->
             a.addExpense(100L + i, "r3-$i")
             if (a.engine.sync() is SyncEngine.SyncResult.Success) ok++
+            if (i == threshold - 1) shardsAtThreshold = decodeManifestOf(env.backend, env.pass).shards.size
         }
         val manifest = decodeManifestOf(env.backend, env.pass)
         val cSession = c.engine.sync()
 
         val out = R3Outcome(
             sessionsOk = ok,
+            shardsAtThresholdCrossing = shardsAtThreshold,
             shardsAfter = manifest.shards.size,
             snapshotsAfter = manifest.latestSnapshots.size,
             freshDeviceTxCount = c.txCount(),
             freshDeviceSession = resultLabel(cSession),
-            summary = "R3 compaction via 12 sessions: sessionsOk=$ok/12, manifestShards=${manifest.shards.size}, " +
-                "manifestSnapshots=${manifest.latestSnapshots.size}, freshDeviceTx=${c.txCount()} " +
-                "(freshDeviceSession=${resultLabel(cSession)})",
+            summary = "R3 compaction via ${threshold + 1} sessions: sessionsOk=$ok/${threshold + 1}, " +
+                "shardsAtThresholdCrossing=$shardsAtThreshold (0 = compacted right after shard #$threshold), " +
+                "manifestShards=${manifest.shards.size}, manifestSnapshots=${manifest.latestSnapshots.size}, " +
+                "freshDeviceTx=${c.txCount()} (freshDeviceSession=${resultLabel(cSession)})",
         )
         println(out.summary)
         return out

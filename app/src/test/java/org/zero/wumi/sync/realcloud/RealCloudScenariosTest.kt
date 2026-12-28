@@ -2,9 +2,11 @@ package org.zero.wumi.sync.realcloud
 
 import java.security.SecureRandom
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlin.time.Duration.Companion.seconds
+import okhttp3.OkHttpClient
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -62,10 +64,43 @@ class RealCloudScenariosTest {
         }
     }
 
-    /** 每条剧本独立子目录 + 逐级 MKCOL 父目录（已存在视为成功）；仓库即 `<base>/<sub>/wumi/`。 */
+    /**
+     * 每条剧本独立子目录 + 逐级 MKCOL 父目录（已存在视为成功）；仓库即 `<base>/<sub>/wumi/`。
+     * [sub] 的首尾斜杠一律剥掉再拼接：OkHttp 原样保留路径里的空段，坚果云对含 `//` 的路径
+     * 回 400 IllegalArgument「the nustore path is not valid」（真云实测）。
+     */
     private suspend fun newEnv(sub: String): CloudEnv {
-        ensureRemoteDirs(WebDavBackend(url, user, pass), "$base/$sub")
-        return CloudEnv(WebDavBackend("$url$base/$sub", user, pass))
+        val dir = "$base/${sub.trim('/')}"
+        ensureRemoteDirs(backend(url), dir)
+        return CloudEnv(backend("$url$dir"))
+    }
+
+    /**
+     * 剧本用后端：生产 [WebDavBackend] + 与生产等价超时的独立客户端。环境变量
+     * `WUMI_REAL_DAV_DEBUG=1` 时追加请求级日志（每个响应一行，≥400 附响应体与请求条件头）——
+     * 真云排障用：只打印路径与状态，不打印任何凭据。
+     */
+    private fun backend(baseUrl: String): WebDavBackend {
+        val builder = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+        if (System.getenv("WUMI_REAL_DAV_DEBUG") == "1") {
+            builder.addInterceptor { chain ->
+                val req = chain.request()
+                val resp = chain.proceed(req)
+                val cond = req.header("If-Match") ?: req.header("If-None-Match")?.let { "If-None-Match=$it" } ?: ""
+                val line = "DAV ${resp.code} ${req.method} ${req.url.encodedPath} $cond len=${req.body?.contentLength() ?: -1}"
+                println(
+                    if (resp.code >= 400) {
+                        "$line BODY=${runCatching { resp.peekBody(500).string() }.getOrDefault("?")}"
+                    } else {
+                        line
+                    },
+                )
+                resp
+            }
+        }
+        return WebDavBackend(baseUrl, user, pass, builder.build())
     }
 
     @Test
@@ -82,7 +117,7 @@ class RealCloudScenariosTest {
     fun r2_concurrent_first_init_blind_write() = runTest(timeout = 300.seconds) {
         val out = scenarioR2(newEnv("/r2"))
         // createOnlyPut 只记录实际结果（Ok=覆盖型 / Conflict=规范），不断言——这正是本剧本要回答的问题
-        assertEquals("全新设备看到全部 3 笔", 3, out.cTxCount)
+        assertEquals("全新设备看到 A 与 B 的全部记录", out.expectedTxCount, out.cTxCount)
         assertEquals("全新设备看到双方账户", 2, out.cAccountCount)
         assertTrue("C 见 A 的数据", out.cSeesA)
         assertTrue("C 见 B 的数据", out.cSeesB)
@@ -91,10 +126,13 @@ class RealCloudScenariosTest {
     @Test
     fun r3_compaction_via_12_sessions() = runTest(timeout = 600.seconds) {
         val out = scenarioR3(newEnv("/r3"))
-        assertEquals("12 个会话全部成功", 12, out.sessionsOk)
-        assertEquals("压实后清单 shards 清空", 0, out.shardsAfter)
+        assertEquals("全部会话成功", 12, out.sessionsOk)
+        // 压实条件是分片数超过 KEEP_SHARDS：第 11 片登记后立即压实（PUT 不回 ETag 的服务器上
+        // 压实自带 GET 取 etag——v0.3 沿用写回 etag 的做法在坚果云上从未成功），第 12 个会话再登记 1 片
+        assertEquals("跨过阈值的那次会话即压实：清单分片清零", 0, out.shardsAtThresholdCrossing)
+        assertEquals("其后一次登记留下 1 片", 1, out.shardsAfter)
         assertEquals("清单只剩一个快照", 1, out.snapshotsAfter)
-        assertEquals("全新设备经快照看到全部 12 笔", 12, out.freshDeviceTxCount)
+        assertEquals("全新设备经快照与余片看到全部 12 笔", 12, out.freshDeviceTxCount)
     }
 
     @Test

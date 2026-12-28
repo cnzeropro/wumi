@@ -1120,8 +1120,10 @@ class SyncEngine(
         /** ops 分片容量上限（spec §3.1 ≤500 条/片）。 */
         private const val SHARD_MAX_ENTITIES = 500
 
-        /** 压实保留的最近片数。 */
-        private const val KEEP_SHARDS = 10
+        /**
+         * 压实阈值：清单分片数**超过**该值即压实（公开供真云 harness 按同一数字布置剧本，避免两处漂移）。
+         */
+        const val KEEP_SHARDS = 10
 
         /** 压实独立读-写周期的尝试次数（Conflict 重读后再试一次）。 */
         private const val COMPACT_ATTEMPTS = 2
