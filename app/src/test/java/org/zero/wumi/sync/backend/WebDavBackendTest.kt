@@ -6,6 +6,7 @@ import java.util.Base64
 import kotlinx.coroutines.test.runTest
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.SocketPolicy
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -177,6 +178,27 @@ class WebDavBackendTest {
         backend.get("/b.enc")
         // 不可解析不覆盖已有样本，也不抛出（对时尽力而为）
         assertEquals(1_735_689_600_000L, backend.lastServerTimeMs)
+    }
+
+    @Test
+    fun body_read_failure_keeps_last_server_time_unchanged() = runTest {
+        // 采样配对第二条守卫（spec §3）：响应头已到（Date 已换新值）而读 body 抛异常时，
+        // 不得留下已更新的服务器时间——否则该值会与下一个不刷新 Date 头的响应（如 404）
+        // 错配新旧时刻，污染对时偏移
+        server.enqueue(MockResponse().setResponseCode(200).setBody("a").setHeader("Date", "Wed, 01 Jan 2025 00:00:00 GMT"))
+        backend.get("/a.enc")
+        val before = backend.lastServerTimeMs
+        assertEquals(1_735_689_600_000L, before)
+
+        // 分块体中途断开：execute() 拿到响应头，bytes() 抛 IOException
+        server.enqueue(
+            MockResponse().setResponseCode(200)
+                .setHeader("Date", "Wed, 01 Jan 2025 01:00:00 GMT")
+                .setChunkedBody("cipher", 4)
+                .setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY),
+        )
+        assertThrows<IOException> { backend.get("/b.enc") }
+        assertEquals("响应体读取失败不更新服务器时间样本", before, backend.lastServerTimeMs)
     }
 
     @Test

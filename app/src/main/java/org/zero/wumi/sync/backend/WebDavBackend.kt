@@ -60,8 +60,9 @@ class WebDavBackend(
         .build()
 
     /**
-     * 最近一次成功响应的 `Date` 头（epoch 毫秒）：SyncEngine 逐响应对时采样用
-     * （调用返回后读取、值变化时与当前时刻配对）。IO 线程写、采样方读，@Volatile 保可见性。
+     * 最近一次**完整读取**的成功响应（2xx，含 207）的 `Date` 头（epoch 毫秒）：SyncEngine
+     * 逐响应对时采样用（调用返回后读取、值变化时与当前时刻配对）。响应体读取抛异常时不算
+     * 完整响应、不更新本值（spec §3 采样守卫）。IO 线程写、采样方读，@Volatile 保可见性。
      */
     @Volatile
     override var lastServerTimeMs: Long? = null
@@ -208,8 +209,12 @@ class WebDavBackend(
             throw IOException("WebDAV ${request.method} ${request.url} failed", e)
         }
         return response.use {
+            // 采样守卫第二条（spec §3）：必须在响应体读取成功**之后**才记录服务器时间——
+            // 响应头已到而读 body 抛异常时不得留下已更新的时间样本，否则它会与下一个不
+            // 刷新 Date 头的响应（如 404）错配新旧时刻，污染对时偏移
+            val result = transform(it)
             recordServerTime(it)
-            transform(it)
+            result
         }
     }
 
