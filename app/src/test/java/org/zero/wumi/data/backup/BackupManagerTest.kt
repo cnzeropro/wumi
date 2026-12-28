@@ -168,6 +168,7 @@ class BackupManagerTest {
         db.settingDao().put(SettingEntity(AndroidPassStore.KEY_SYNC_PASS_ENC, "enc-blob"))
         db.settingDao().put(SettingEntity(AndroidPassStore.KEY_PASS_SALT, "salt-b64"))
         db.settingDao().put(SettingEntity(AndroidPassStore.KEY_PASS_CHECK, "check-b64"))
+        db.settingDao().put(SettingEntity("clockOffsetMs", "987654321"))   // 本机钟差（v0.4 对时），同属本机态
         db.settingDao().put(SettingEntity(KEY_LAST_SYNC_AT, "1700000000000"))   // 业务键（对照组）
 
         val text = mgr.backupNow().readText()
@@ -177,11 +178,13 @@ class BackupManagerTest {
         assertFalse(text.contains("\"syncPassEnc\""))
         assertFalse(text.contains("\"passStoreSalt\""))
         assertFalse(text.contains("\"passCheck\""))
+        assertFalse(text.contains("\"clockOffsetMs\""))
         assertFalse(text.contains("dev-local-id"))
         assertFalse(text.contains("dav-app-pass"))
         assertFalse(text.contains("enc-blob"))
         assertFalse(text.contains("salt-b64"))
         assertFalse(text.contains("check-b64"))
+        assertFalse(text.contains("987654321"))
         assertTrue(text.contains("\"$KEY_LAST_SYNC_AT\""))   // 对照组：非本机态键照常导出
     }
 
