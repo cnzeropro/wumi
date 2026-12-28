@@ -1,6 +1,7 @@
 package org.zero.wumi.sync.engine
 
 import androidx.room.withTransaction
+import android.util.Log
 import java.io.IOException
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
@@ -159,6 +160,7 @@ class SyncEngine(
      *
      * 失败语义：口令未配置/错误 → [SyncResult.Failed]；网络层（IOException）→ [SyncResult.Offline]；
      * 服务端限流（[ServerBusyException]）→ [SyncResult.Failed]（busyCount 递增驱动退避，成功后清零）；
+     * 其余非预期异常 → [SyncResult.Failed]（固定中文文案，Log.e 记录细节）；
      * 分片损坏（GCM 失败/JSON 畸形）→ 跳过该片继续，不致整体失败（spec §5）。
      *
      * 状态流（Task 11）：进入即置 SYNCING；终态落 OK（同时把最近同步时间写回 settings，
@@ -261,7 +263,10 @@ class SyncEngine(
         } catch (e: WrongPassException) {
             SyncResult.Failed("口令错误")
         } catch (e: Exception) {
-            SyncResult.Failed(e.message ?: "同步失败")
+            // 非预期异常（畸形地址、序列化崩溃等）：内部 message 可能是英文技术细节甚至含
+            // 地址等敏感信息，不得透给 UI——固定中文文案，细节只进日志供排障
+            Log.e(TAG, "sync failed", e)
+            SyncResult.Failed("同步失败，请重试")
         }
     }
 
@@ -553,6 +558,9 @@ class SyncEngine(
     }
 
     companion object {
+        /** 日志标签。 */
+        private const val TAG = "SyncEngine"
+
         /** 远端仓库根（spec §6.1 布局）。 */
         const val ROOT = "/wumi"
 

@@ -144,7 +144,7 @@ class SyncViewModel @Inject constructor(
         }
     }
 
-    /** 立即同步：引擎会话式同步（结果映射 Snackbar）；成功后写 settings 最近同步时间。 */
+    /** 立即同步：引擎会话式同步（结果映射 Snackbar）；成功后从引擎状态回显最近同步时间（KEY_LAST_SYNC_AT 只由引擎写）。 */
     fun syncNow(): Job = viewModelScope.launch {
         if (_form.value.url.isBlank()) {
             _message.send("请先保存同步配置")
@@ -154,9 +154,8 @@ class SyncViewModel @Inject constructor(
         try {
             when (val r = engine.sync()) {
                 is SyncEngine.SyncResult.Success -> {
-                    val now = System.currentTimeMillis()
-                    settingDao.put(SettingEntity(KEY_LAST_SYNC_AT, now.toString()))
-                    _status.value = _status.value.copy(lastSyncAt = now, error = null)
+                    // 引擎在 sync() 成功时已写 settings 并把时刻放进 syncState——此处只回显，不再双写
+                    _status.value = _status.value.copy(lastSyncAt = engine.syncState.value.lastOkAt, error = null)
                     _message.send("同步完成")
                 }
                 is SyncEngine.SyncResult.Offline -> {

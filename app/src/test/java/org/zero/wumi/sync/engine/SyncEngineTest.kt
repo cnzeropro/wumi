@@ -270,4 +270,19 @@ class SyncEngineTest {
         assertTrue("会话应产生后端调用", recording.threads.isNotEmpty())
         assertTrue("会话体不得在调用方线程执行：${recording.threads}", recording.threads.none { it == caller })
     }
+
+    // ---- ⑥ 非预期异常：固定中文文案（v0.4 Task 5）----
+
+    /**
+     * 后端工厂抛非预期异常（如畸形服务器地址的 IllegalArgumentException）时，
+     * 不得把内部异常 message（英文技术细节，可能含地址等敏感信息）直接透给 UI——
+     * 固定中文文案兜底，细节只进日志。
+     */
+    @Test
+    fun unexpected_exception_maps_to_fixed_message() = runTest {
+        val result = SyncEngine(db, { throw IllegalArgumentException("malformed url") }, passStore, "dev-a").sync()
+
+        assertTrue(result.toString(), result is SyncEngine.SyncResult.Failed)
+        assertEquals("同步失败，请重试", (result as SyncEngine.SyncResult.Failed).reason)
+    }
 }

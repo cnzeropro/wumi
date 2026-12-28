@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.Manifest
 import androidx.test.core.app.ApplicationProvider
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -29,6 +30,36 @@ class ManifestDeclarationTest {
         assertTrue(
             "联网功能需要 android.permission.INTERNET，Manifest 当前声明：$requested",
             Manifest.permission.INTERNET in requested,
+        )
+    }
+
+    /**
+     * 权限白名单恰等：合并 Manifest 的权限集合必须与预期完全一致——
+     * 缺声明则对应功能在真机上静默失效（见上例教训），多声明则无声扩大攻击面
+     * （新依赖带入的权限不会有任何编译期提醒），所以双向都报。
+     *
+     * 预期集合来源：app 自身声明的 [Manifest.permission.INTERNET]；其余为依赖经
+     * manifest 合并带入——WorkManager（work-runtime）：WAKE_LOCK / ACCESS_NETWORK_STATE /
+     * RECEIVE_BOOT_COMPLETED / FOREGROUND_SERVICE；androidx 核心：
+     * `${applicationId}.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`。
+     */
+    @Test
+    fun permissions_exactly_match_whitelist() {
+        val ctx = ApplicationProvider.getApplicationContext<Context>()
+        val expected = setOf(
+            Manifest.permission.INTERNET,
+            "android.permission.WAKE_LOCK",
+            "android.permission.ACCESS_NETWORK_STATE",
+            "android.permission.RECEIVE_BOOT_COMPLETED",
+            "android.permission.FOREGROUND_SERVICE",
+            "org.zero.wumi.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
+        )
+        val actual = ctx.packageManager.getPackageInfo(ctx.packageName, PackageManager.GET_PERMISSIONS)
+            .requestedPermissions.orEmpty().toSet()
+        assertEquals(
+            "合并 Manifest 权限应恰等于白名单，实际：$actual",
+            expected,
+            actual,
         )
     }
 }
