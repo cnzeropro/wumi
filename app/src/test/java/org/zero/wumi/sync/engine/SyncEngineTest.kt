@@ -973,6 +973,87 @@ class SyncEngineTest {
         assertTrue("offset ${nowProvider.offset()}", abs(nowProvider.offset() - 120_000L) <= 1_000)
     }
 
+    @Test
+    fun sampling_uses_last_response_sample_when_server_time_changes() = runTest {
+        // 阶跃钟（冻结，非连续）：轮 2 重读清单的响应起服务器时间跳至 S2——落盘须用**最后一个**
+        // 样本 (S2, 收到时刻)，而非首个样本（S1 配对，差 60s）或会话结束时刻（差收尾 PBKDF2
+        // 与 finalize 延时）。S2 在阶跃时刻现场生成：其样本配对 (S2, ≈生成时刻) ≈ +180s 精确成立
+        val nowProvider = NowProvider()
+        val realStart = System.currentTimeMillis()
+        val s1 = realStart + 120_000
+        val inner = InMemoryWebDav()
+        inner.serverTimeMs = s1
+        var manifestGets = 0
+        var steppedMs: Long? = null
+        val stepped = object : SyncBackend by inner {
+            override val lastServerTimeMs: Long? get() = steppedMs ?: s1
+            override suspend fun get(path: String): FileWithEtag? {
+                val r = inner.get(path)
+                if (path == MANIFEST_PATH) {
+                    manifestGets++
+                    if (manifestGets >= 2 && steppedMs == null) steppedMs = System.currentTimeMillis() + 180_000
+                }
+                return r
+            }
+        }
+        val realDao = db.settingDao()
+        val slowDao = object : SettingDao by realDao {
+            override suspend fun put(e: SettingEntity) {
+                if (e.key == KEY_SEEN_SNAPSHOTS) Thread.sleep(3_000) // 收尾延时：会话结束时刻不得计入
+                realDao.put(e)
+            }
+        }
+
+        assertEquals(
+            SyncEngine.SyncResult.Success,
+            SyncEngine(db, { stepped }, passStore, "dev-a", settings = slowDao, nowProvider = nowProvider).sync(),
+        )
+
+        // 最后样本胜出：首个样本是 S1（→ +120s，差 60s）；旧采样点把收尾延时计入（偏小 ≥3s）
+        // ——两者都出 ±1s 容差
+        assertTrue("offset ${nowProvider.offset()}", abs(nowProvider.offset() - 180_000L) <= 1_000)
+    }
+
+    @Test
+    fun sampling_ignores_responses_that_do_not_refresh_server_time() = runTest {
+        // 值变化守卫：最后带 Date 的正常响应之后，某个 GET 以 ≥3s 真实延时返回 null（模拟不
+        // 刷新 Date 头的 404——lastServerTimeMs 保持旧值）——守卫下不产生新样本，旧服务器
+        // 时间不得配上 404 之后的新时刻；无守卫时偏移偏小 ≥3s。借压实周期的清单重读制造该 GET
+        val engineA = settingsEngine()
+        seedTx(100)
+        assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
+        growShardCount(extra = 10) // 清单 11 片 → 目标会话 finalize 后压实重读清单（manifest GET #2）
+        val realStart = System.currentTimeMillis()
+        backend.serverTimeMs = realStart + 120_000 // 冻结钟（engineA 已收工，注入只影响目标会话）
+        var manifestGets = 0
+        val slow404 = object : SyncBackend by backend {
+            override suspend fun get(path: String): FileWithEtag? {
+                if (path == MANIFEST_PATH) {
+                    manifestGets++
+                    if (manifestGets == 2) { // 压实周期的重读：慢 404，不刷新 Date 头
+                        Thread.sleep(3_000)
+                        return null
+                    }
+                }
+                return backend.get(path)
+            }
+        }
+        val nowProvider = NowProvider()
+        val dbB = newDb()
+        try {
+            assertEquals(
+                SyncEngine.SyncResult.Success,
+                SyncEngine(dbB, { slow404 }, passStore, "dev-b", settings = dbB.settingDao(), nowProvider = nowProvider).sync(),
+            )
+
+            // 守卫生效：落盘样本仍是首个正常响应的配对 (S, ≈realStart) → +120s；无守卫时
+            // 404 之后的重记把全部拉取解密 + 3s 延时算进偏移 → ≤ +117s
+            assertTrue("offset ${nowProvider.offset()}", abs(nowProvider.offset() - 120_000L) <= 1_000)
+        } finally {
+            dbB.close()
+        }
+    }
+
     /**
      * 会话体不得在调用方线程执行。调用方是 ViewModel 的主线程，而会话里每个文件的加解密都要做
      * 210k 迭代的 PBKDF2——在主线程跑会让界面冻结甚至 ANR（2026-12-18 真机盲区排查发现）。
