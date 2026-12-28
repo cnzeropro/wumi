@@ -124,7 +124,8 @@ private class SamplingBackend(private val inner: SyncBackend) : SyncBackend by i
  * ⑧ finalize（读即确认与 CAS 成功两条出口共用）：**登记成功后才删 outbox**，同事务把新片
  *   并入 consumedShards、快照并入 seenSnapshots、按「是否仍有未能登记的孤儿」落盘对账义务；
  * ⑨ 压实：独立「读-判定-写」周期（见 [compactIfNeeded]），前置三条——片数超限、清单分片
- *   全部已在本机 consumedShards、清单快照全部已在 seenSnapshots——任一不成立不压实，
+ *   全部已在本机 consumedShards **或已放弃**、清单快照全部已在 seenSnapshots **或已放弃**
+ *   （放弃 = 对所有设备同样不可读，视为已了结，spec §4）——任一不成立不压实，
  *   防止把拉不到的数据从同步线上抹掉。
  *
  * **LWW 三理论边界与防线**（T7 审查裁决 A 强制落地）：
