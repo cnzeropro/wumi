@@ -170,6 +170,23 @@ class SyncTriggerTest {
         assertTrue(db.outboxDao().pending().isEmpty())
     }
 
+    // ---- ③b 义务未了时 outbox 为空也排期（v0.4 spec §1.5 规则 3：对账义务的触发点） ----
+
+    @Test
+    fun schedule_sync_triggers_with_empty_outbox_when_reconcile_pending() = runTest {
+        val engine = configuredEngine(this)
+        // 义务为 true、outbox 为空：防抖到点后仍须发起会话——义务的修复不能只等 6h 周期任务、
+        // 手动同步或下一次写入（无义务且 outbox 为空不触发的反向用例见 ② 第一段）
+        db.settingDao().put(SettingEntity(KEY_RECONCILE_PENDING, "true"))
+
+        val scheduled = engine.scheduleSyncIfDirty(debounceMs = 1_000)
+        advanceUntilIdle()
+        scheduled!!.join()
+
+        assertEquals(SyncEngine.Phase.OK, engine.syncState.value.phase)
+        assertNotNull("会话确实发生（空仓库首初始化）", backend.get(SyncEngine.MANIFEST_PATH))
+    }
+
     // ---- ④ 会话全路径互斥（T11 审查 Important）：已有会话在途 → 第二会话被拒且不污染状态流 ----
 
     @Test

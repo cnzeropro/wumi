@@ -68,14 +68,17 @@ private data class UnlistedFiles(val shards: List<String>, val snapshots: List<S
  * ④ 拉取合并：清单片 ∪ 对账孤儿 − 本机已见集合（排除本会话自己刚推的片）逐片解密，
  *   同 id 多版本按 (updatedAt, deviceId) 升序 LWW 合并入 Room；解密失败的片不记入已见
  *   （下次同步重试）；合并入库与已见记账同一事务；
- * ⑤ 推送：outbox 未打包行按 (entityType, recordId) 去重取当前行 → ≤500 条/片唯一名裸 PUT，
+ * ⑤ 未注册即广播：devices 不含本机（登记被盲写抹掉、云端清空重建/换仓库）→ 本次会话上传
+ *   一份全量快照，本机数据经 LWW 重新进入同步线（见 [runSession] 不变式 4）；
+ * ⑥ 推送：outbox 未打包行按 (entityType, recordId) 去重取当前行 → ≤500 条/片唯一名裸 PUT，
  *   **不删 outbox**；
- * ⑥ 清单登记：next = 读到的清单 + 已并入本机的孤儿 + 本会话新片/快照 + 本机设备注册；
+ * ⑦ 清单登记：next = 读到的清单 + 已并入本机的孤儿 + 本会话新片/快照 + 本机设备注册；
  *   next == manifest → 读即确认；否则 If-Match CAS 写回，Conflict 回①重拉重放（≤3 轮防活锁）；
- * ⑦ finalize（读即确认与 CAS 成功两条出口共用）：**登记成功后才删 outbox**，同事务把新片
+ * ⑧ finalize（读即确认与 CAS 成功两条出口共用）：**登记成功后才删 outbox**，同事务把新片
  *   并入 consumedShards、快照并入 seenSnapshots、按「是否仍有未能登记的孤儿」落盘对账义务；
- * ⑧ 压实：独立「读-判定-写」周期（见 [compactIfNeeded]），片数超限且清单分片全部已在本机
- *   consumedShards 才执行——本次会话有片拉不下来就不压实，防止把拉不到的数据从同步线上抹掉。
+ * ⑨ 压实：独立「读-判定-写」周期（见 [compactIfNeeded]），前置三条——片数超限、清单分片
+ *   全部已在本机 consumedShards、清单快照全部已在 seenSnapshots——任一不成立不压实，
+ *   防止把拉不到的数据从同步线上抹掉。
  *
  * **LWW 三理论边界与防线**（T7 审查裁决 A 强制落地）：
  * - (a) 双设备带内乱序依赖：消费侧对同 id 多版本**按 updatedAt 升序**（次级 deviceId 升序）排序回放，
@@ -230,9 +233,11 @@ class SyncEngine(
 
     /**
      * 脏触发防抖调度（业务写入 30s / 回前台 5s 共用入口）：防抖窗口内的新请求合并为一次
-     * （同一时刻只有一个排期任务）；到点后过两道门禁——outbox 为空不触发、未配置不触发——
-     * 通过才调 [sync]。「已有会话在途」门禁内移至 [sync] 入口 CAS：撞锁返回的 Failed 不写
-     * 状态流，此处直接忽略结果即可（角标语义不受污染，outbox 残留由下个触发点补推）。
+     * （同一时刻只有一个排期任务）；到点后过两道门禁——outbox 为空**且对账义务已了**不
+     * 触发、未配置不触发——通过才调 [sync]。义务未了时 outbox 为空也排期（spec §1.5
+     * 规则 3）：义务的修复不能只等 6h 周期任务、手动同步或下一次写入。「已有会话在途」
+     * 门禁内移至 [sync] 入口 CAS：撞锁返回的 Failed 不写状态流，此处直接忽略结果即可
+     * （角标语义不受污染，outbox 残留由下个触发点补推）。
      *
      * @param debounceMs 防抖窗口：业务写入用默认 [WRITE_DEBOUNCE_MS]，回前台用 [FOREGROUND_DEBOUNCE_MS]；
      *   busyCount > 0（503 退避中）时改用 [busyDebounceMs] 的递增窗口
@@ -251,7 +256,7 @@ class SyncEngine(
             } finally {
                 scheduled.set(false)
             }
-            if (db.outboxDao().pending().isNotEmpty() && isConfigured()) sync()
+            if ((db.outboxDao().pending().isNotEmpty() || loadReconcilePending()) && isConfigured()) sync()
         }
     }
 
@@ -314,7 +319,7 @@ class SyncEngine(
     // ---- 会话主体（≤3 轮 manifest 乐观锁重试） ----
 
     /**
-     * 会话主体（v0.4 单一路径）。三个不变式（KDoc 按控制者裁决的推理链）：
+     * 会话主体（v0.4 单一路径）。四个不变式（KDoc 按控制者裁决的推理链）：
      *
      * **1. 盲写者对账原则**：首初始化的 create-only 清单写入在覆盖型服务器（坚果云）上
      * 无法区分「真创建」与「覆盖了别人」，一律记对账义务（[KEY_RECONCILE_PENDING]，
@@ -335,6 +340,15 @@ class SyncEngine(
      * 删除。CAS Conflict 轮里已上传的分片名仍有效（唯一名不会被覆盖），下一轮把它们追加
      * 进新读到的清单即可，不必重传（[packedSeqs] 去重）；3 轮耗尽则 outbox 完整保留，
      * 下次同步重试，数据不丢。
+     *
+     * **4. 未注册即广播（被抹除方自愈，去单点）**：对账义务只挂在盲写者一台——它若退网、
+     * 卸载或义务因故丢失，被抹掉的登记就无人修复。因此常规路径读到清单后，若 `devices`
+     * 不含本机，本次会话上传一份全量快照并随登记写入清单：本机全部数据经 LWW 重新进入
+     * 同步线，不依赖任何别的设备来修。同一条规则覆盖「云端目录被清空重建 / 换仓库」——
+     * 后接入设备读到清单走常规路径时 outbox 为空、无物可推，独有数据会永久留在本机
+     * （v0.3 → v0.4 升级的旧格式门禁正是引导用户清空云端目录）。每台设备对每个仓库至多
+     * 广播一次（登记成功即注册，devices 含本机后不再广播）；广播后会话失败的孤儿快照
+     * 不在清单即不会被拉取，无害。
      */
     private suspend fun runSession(backend: SyncBackend, pass: CharArray): SyncResult {
         // —— 会话级状态（跨轮保留）——
@@ -387,10 +401,19 @@ class SyncEngine(
             // ④ 拉取合并（清单 ∪ 孤儿 − 已见 − 本会话自己的新文件）
             pullAndMerge(backend, pass, manifest, orphans, consumed, seen, newShards, pendingOwnSnapshot)
 
-            // ⑤ 推送（只上传，不删 outbox）
+            // ⑤ 未注册即广播：devices 不含本机 = 本机数据不在同步线的任何保证之内——要么登记
+            //    被盲写抹掉（对账义务只挂在盲写者一台，它退网/卸载即无人修复），要么云端目录
+            //    被清空重建/换仓库后本机读到他人清单（outbox 已空、无物可推）。上传一份全量快照，
+            //    本机全部数据经 LWW 重新进入同步线，不依赖任何别的设备来修。登记成功（devices
+            //    含本机）后不再广播；会话失败的孤儿快照不在清单即不会被拉取，无害
+            if (deviceId !in manifest.devices && pendingOwnSnapshot == null) {
+                pendingOwnSnapshot = putSnapshot(backend, pass, collectSnapshotEntities())
+            }
+
+            // ⑥ 推送（只上传，不删 outbox）
             pushOutbox(backend, pass, newShards, packedSeqs)
 
-            // ⑥ 清单登记：已并入本机的孤儿（本轮拉取成功或早已消费）+ 本会话新文件 + 设备注册
+            // ⑦ 清单登记：已并入本机的孤儿（本轮拉取成功或早已消费）+ 本会话新文件 + 设备注册
             val accountedShards = orphans.shards.filter { it in consumed }
             val accountedSnapshots = orphans.snapshots.filter { it in seen }
             val next = manifest.copy(
@@ -536,7 +559,7 @@ class SyncEngine(
         }
     }
 
-    // ---- ⑤ outbox 出队推送 ----
+    // ---- ⑥ outbox 出队推送 ----
 
     /** outbox 去重读出（只存 id 不存载荷）→ 当前行全量转 OpEntity；行已物理删则丢弃该条。 */
     private suspend fun currentOp(entry: OutboxEntity): OpEntity? = when (entry.entityType) {
@@ -587,7 +610,7 @@ class SyncEngine(
         }
     }
 
-    // ---- ⑦ finalize：登记成功后的收尾 ----
+    // ---- ⑧ finalize：登记成功后的收尾 ----
 
     /**
      * 登记收尾（读即确认与 CAS 成功共用）：同一事务内删 outbox 已打包行、把新片并入
@@ -620,7 +643,7 @@ class SyncEngine(
         newShards.clear()
     }
 
-    // ---- ⑧ 压实 ----
+    // ---- ⑨ 压实 ----
 
     /**
      * 压实（尽力而为，独立「读-判定-写」周期，≤2 次尝试）。

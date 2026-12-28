@@ -289,9 +289,11 @@ class SyncEngineTest {
             assertNotNull("B must pull A's account", acc)
             assertEquals("现金", acc!!.name)
             assertEquals(2500L, dbB.transactionDao().getById(seeded.id)!!.amountMinor)
-            // B 的已见集合覆盖 A 的片名与快照路径
+            // B 的已消费覆盖 A 的片名；已见覆盖 A 的快照路径，另含自己广播的快照（未注册即
+            // 广播——B 首次接入不在 devices 里，finalize 把广播快照一并记账）
             assertEquals(manifestBefore.shards.toSet(), readConsumed(dbB))
-            assertEquals(manifestBefore.latestSnapshots.toSet(), readSeen(dbB))
+            assertTrue("B 的已见须覆盖 A 的快照: ${readSeen(dbB)}", readSeen(dbB).containsAll(manifestBefore.latestSnapshots))
+            assertTrue(readSeen(dbB).any { "-dev-b-" in it })
         } finally {
             dbB.close()
         }
@@ -480,6 +482,151 @@ class SyncEngineTest {
             assertEquals(2, dbC.accountDao().allForBackup().size)
         } finally {
             dbC.close()
+        }
+    }
+
+    // ---- ③b 未注册即广播（spec §1.5 规则 4：被抹除方自愈，去单点） ----
+
+    /** 解密云端密文文件的明文（断言快照内容用——Snapshot 为引擎文件私有，按 JSON 文本检查）。 */
+    private suspend fun decryptToPlain(dav: SyncBackend, relative: String): String =
+        String(CryptoEngine.decrypt(dav.get("$ROOT/$relative")!!.bytes, pass), Charsets.UTF_8)
+
+    /** 指定后端上的清单解码（清空重建用例的仓库是局部新实例，不走类字段 backend）。 */
+    private suspend fun decodeManifestOf(dav: SyncBackend): Manifest =
+        SyncJson.decodeFromString<Manifest>(String(CryptoEngine.decrypt(dav.get(MANIFEST_PATH)!!.bytes, pass), Charsets.UTF_8))
+
+    @Test
+    fun wiped_repo_rebuilt_by_reregistering_broadcast() = runTest {
+        // FIX-2 (a) 清空重建：云端目录被清空重建后，后接入设备读到清单走常规路径、outbox 已空
+        // 无物可推——「未注册即广播」把它的独有数据经全量快照重新推回同步线
+        var cloud = InMemoryWebDav()
+        val dbA = newDb()
+        val dbB = newDb()
+        try {
+            val engineA = SyncEngine(dbA, { cloud }, passStore, "dev-a", clock = { 1_000L }, settings = dbA.settingDao())
+            val engineB = SyncEngine(dbB, { cloud }, passStore, "dev-b", clock = { 2_000L }, settings = dbB.settingDao())
+            seedTx(100, "dev-a", database = dbA)
+            seedTx(200, "dev-b", now = 2L, database = dbB)
+            assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
+            assertEquals(SyncEngine.SyncResult.Success, engineB.sync())
+            val bOnly = seedTx(300, "dev-b", now = 3L, database = dbB)
+            assertEquals(SyncEngine.SyncResult.Success, engineB.sync()) // B 的独有记录只进过旧仓库
+
+            cloud = InMemoryWebDav() // 云端目录被清空重建（本地库与 settings 原样保留）
+
+            assertEquals(SyncEngine.SyncResult.Success, engineA.sync()) // A 首初始化新仓库
+            assertEquals(SyncEngine.SyncResult.Success, engineB.sync()) // B 常规路径：未注册 → 广播
+
+            val manifest = decodeManifestOf(cloud)
+            val bSnap = manifest.latestSnapshots.first { "-dev-b-" in it }
+            assertTrue("B 的广播快照含 B 独有记录", bOnly.id in decryptToPlain(cloud, bSnap))
+
+            assertEquals(SyncEngine.SyncResult.Success, engineA.sync()) // A 再同步
+            assertNotNull("A 拿到 B 的独有记录", dbA.transactionDao().getById(bOnly.id))
+
+            val dbC = newDb()
+            try {
+                assertEquals(
+                    SyncEngine.SyncResult.Success,
+                    SyncEngine(dbC, { cloud }, passStore, "dev-c").sync(),
+                )
+                assertEquals("三台数据齐全", 3, dbC.transactionDao().allForBackup().size)
+            } finally {
+                dbC.close()
+            }
+        } finally {
+            dbA.close()
+            dbB.close()
+        }
+    }
+
+    @Test
+    fun unregistered_device_rebroadcasts_when_reconciler_is_gone() = runTest {
+        // FIX-2 (b) 义务无人履行时的自愈：对账义务只挂在盲写者 B 一台，B 收尾冲突耗尽后不再
+        // 同步（退网/卸载）——被抹掉登记的 A 自行同步一次即广播快照、重新登记，恢复全量可见
+        backend.createOverwritesExisting = true
+        val seeded = seedTx(2500)
+        val engineA = settingsEngine()
+
+        val dbB = newDb()
+        try {
+            val accB = account("dev-b", 2L).also { dbB.accountDao().upsert(it) }
+            dbB.outboxDao().enqueue(OutboxEntity(entityType = "account", recordId = accB.id, queuedAt = 2))
+            val racingB = InterleavedBackend(backend, inject = { assertEquals(SyncEngine.SyncResult.Success, engineA.sync()) }, casConflicts = 2)
+            val engineB = SyncEngine(dbB, { racingB }, passStore, "dev-b", settings = dbB.settingDao())
+            assertEquals(SyncEngine.SyncResult.Failed("云端冲突重试超过 3 轮"), engineB.sync())
+            assertEquals("B 负义务但此后不再同步", "true", readReconcile(dbB))
+
+            assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
+            val manifest = decodeManifest()
+            assertTrue("A 被重新登记", "dev-a" in manifest.devices)
+            val aSnap = manifest.latestSnapshots.first { "-dev-a-" in it }
+            assertTrue("A 的广播快照含 A 的记录", seeded.id in decryptToPlain(backend, aSnap))
+
+            val dbC = newDb()
+            try {
+                assertEquals(SyncEngine.SyncResult.Success, engine(dbC, "dev-c").sync())
+                assertNotNull("C 看到 A 的记录", dbC.transactionDao().getById(seeded.id))
+                assertNotNull("C 看到 B 的记录", dbC.accountDao().getById(accB.id))
+            } finally {
+                dbC.close()
+            }
+        } finally {
+            dbB.close()
+        }
+    }
+
+    @Test
+    fun registered_device_incremental_session_uploads_no_snapshot() = runTest {
+        // FIX-2 (c)：已注册设备的常规增量会话不产生任何快照上传（每设备每仓库至多一次广播）
+        val engineA = settingsEngine()
+        seedTx(100)
+        assertEquals(SyncEngine.SyncResult.Success, engineA.sync()) // 注册
+        var snapPuts = 0
+        val counting = object : SyncBackend by backend {
+            override suspend fun put(path: String, bytes: ByteArray, ifMatch: String?): PutResult {
+                if (path.startsWith("$ROOT/snapshots/")) snapPuts++
+                return backend.put(path, bytes, ifMatch)
+            }
+        }
+
+        seedTx(200, now = 2L)
+        assertEquals(
+            SyncEngine.SyncResult.Success,
+            SyncEngine(db, { counting }, passStore, "dev-a", settings = db.settingDao()).sync(),
+        )
+
+        assertEquals("已注册设备的增量会话不上传快照", 0, snapPuts)
+    }
+
+    @Test
+    fun broadcast_retried_after_failed_session_leaves_harmless_orphan() = runTest {
+        // FIX-2 (d)：广播后会话失败（CAS 耗尽）→ 下次会话再次广播并登记成功；多出的孤儿快照
+        // 不在清单即不会被拉取，无害
+        val seeded = seedTx(2500)
+        assertEquals(SyncEngine.SyncResult.Success, settingsEngine().sync()) // A 建仓库并注册
+
+        val dbB = newDb()
+        try {
+            val accB = account("dev-b", 2L).also { dbB.accountDao().upsert(it) }
+            dbB.outboxDao().enqueue(OutboxEntity(entityType = "account", recordId = accB.id, queuedAt = 2))
+            val flaky = ManifestCasFlaker(backend, conflicts = 99)
+            val engineB = SyncEngine(dbB, { flaky }, passStore, "dev-b", settings = dbB.settingDao())
+            assertEquals(SyncEngine.SyncResult.Failed("云端冲突重试超过 3 轮"), engineB.sync())
+            assertEquals("广播已发生（孤儿快照在云端）", 1, backend.list(SNAPSHOTS_DIR).count { "-dev-b-" in it.path })
+            assertFalse("登记未成功", "dev-b" in decodeManifest().devices)
+
+            assertEquals(
+                SyncEngine.SyncResult.Success,
+                SyncEngine(dbB, { backend }, passStore, "dev-b", settings = dbB.settingDao()).sync(),
+            )
+            val manifest = decodeManifest()
+            assertTrue("再次广播并登记成功", "dev-b" in manifest.devices)
+            assertTrue(manifest.latestSnapshots.any { "-dev-b-" in it })
+            assertEquals("孤儿快照无害（仍在云端、不在清单）", 2, backend.list(SNAPSHOTS_DIR).count { "-dev-b-" in it.path })
+            assertTrue(dbB.outboxDao().pending().isEmpty())
+        } finally {
+            dbB.close()
         }
     }
 
