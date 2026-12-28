@@ -629,12 +629,18 @@ class SyncEngine(
      * [org.zero.wumi.sync.backend.WebDavBackend] 在服务端不回 ETag 头时返回占位符
      * `local-<毫秒时间戳>`，而坚果云实测 PUT 不回 ETag——沿用主流程 etag 的紧接第二次
      * If-Match 在坚果云上必然 412、每轮放弃，压实从未生效（v0.3 真机实证）；GET 的 ETag
-     * 则总是真实的。判定与改写都基于**重读到的清单**而非主流程手里的 next：两条前置
-     * （片数超限、清单分片全部已在本机 consumedShards）在重读后重新检查——期间他设备
-     * 登记了本机尚未消费的新分片则前置不成立，本轮放弃（防止把拉不到的数据从同步线上抹掉）。
+     * 则总是真实的。判定与改写都基于**重读到的清单**而非主流程手里的 next：三条前置
+     * （片数超限、清单分片全部已在本机 consumedShards、清单快照全部已在 seenSnapshots）
+     * 在重读后重新检查——期间他设备登记了本机尚未消费的新分片/新快照则前置不成立，本轮
+     * 放弃（防止把拉不到的数据从同步线上抹掉）。
      *
      * [known] 为主流程刚解码的清单，仅作快速路径：片数远未达阈值时免去一次 GET+解密
      * （每次解密都是 210k 迭代的 PBKDF2）；真正超阈值后仍走完整的重读周期。
+     *
+     * 前置三条（重读后逐一检查，任一不成立本轮放弃）：片数超限、**清单内分片本机已全部
+     * 消费**、**清单内快照本机已全部应用**——快照维度与分片并列（spec §1.6）：新设备遇到
+     * 坏掉/缺失的清单快照时快照被静默跳过、分片照常消费，此时若放行压实，会用**不完整**
+     * 的本地全量压实，旧快照与分片被移出清单后，那部分数据对新设备永久不可见。
      *
      * 成功后本地 consumedShards 清空、seenSnapshots 重置为新快照（新快照即本机全量，
      * 无需再拉）；其他设备看到清单变化拉新快照，旧已见记录因不在新清单里自然失效。
@@ -655,6 +661,7 @@ class SyncEngine(
                 val manifest = decodeManifest(pass, file.bytes)
                 if (manifest.shards.size <= KEEP_SHARDS) return
                 if (!consumed.containsAll(manifest.shards)) return
+                if (!seen.containsAll(manifest.latestSnapshots)) return // 前置三条之一：快照已应用
                 val newSnap = putSnapshot(backend, pass, collectSnapshotEntities())
                 val next = manifest.copy(shards = emptyList(), latestSnapshots = listOf(newSnap))
                 when (backend.put(MANIFEST_PATH, encrypt(pass, SyncJson.encodeToString(next)), file.etag)) {

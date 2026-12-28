@@ -627,6 +627,95 @@ class SyncEngineTest {
         assertFalse("损坏片未进已见集合（下次同步重试）", readConsumed().contains(corruptRelative))
     }
 
+    /**
+     * 「清单快照未应用」布置（FIX-1）：A 首同步后真实压实一次——清单只剩 1 张快照 K
+     * （含 account 与基底交易，**仅存于快照、不在任何分片**）；再补 11 个可解密 filler 分片
+     * 超过阈值，并把 dev-c 预注册进 devices（隔离「未注册即广播」对快照计数的干扰）。
+     * 此后 dev-c（全新库、settings 装配、未见过 K）同步。
+     */
+    private suspend fun prepareUnappliedSnapshotRepo(corruptSnapshot: Boolean) {
+        val engineA = SyncEngine(db, { backend }, passStore, "dev-a", clock = { 1_000L }, settings = db.settingDao())
+        seedTx(100)
+        assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
+        growShardCount(extra = 10)
+        assertEquals(SyncEngine.SyncResult.Success, engineA.sync()) // 真实压实：shards=[]、snaps=[K]
+        if (corruptSnapshot) {
+            val snap = decodeManifest().latestSnapshots.single()
+            val broken = backend.get("$ROOT/$snap")!!.bytes.copyOf()
+            broken[broken.size - 1] = (broken[broken.size - 1].toInt() xor 0x01).toByte()
+            backend.put("$ROOT/$snap", broken, null)
+        }
+        growShardCount(extra = 11) // 清单 11 片 > KEEP_SHARDS=10，全部可解密
+        // 预注册 dev-c（改写清单，与 growShardCount 同手法）：本用例只考察压实前置
+        val m = decodeManifest().copy(devices = mapOf("dev-a" to 1_000L, "dev-c" to 1_000L))
+        backend.put(MANIFEST_PATH, encryptForCloud(SyncJson.encodeToString(m)), null)
+    }
+
+    @Test
+    fun compaction_skipped_when_a_listed_snapshot_is_corrupt() = runTest {
+        // FIX-1 变体 A：清单快照密文尾字节翻转（解密失败）→ 分片全部消费也不得压实——
+        // 压实会把快照移出清单，快照独有的基底数据对新设备永久不可见
+        prepareUnappliedSnapshotRepo(corruptSnapshot = true)
+        val manifestBefore = backend.get(MANIFEST_PATH)!!.bytes.copyOf()
+        val snapsBefore = backend.list(SNAPSHOTS_DIR).size
+
+        val dbC = newDb()
+        try {
+            assertEquals(SyncEngine.SyncResult.Success, settingsEngine(dbC, "dev-c").sync())
+
+            assertArrayEquals("清单字节不变（分片与快照仍全部在列）", manifestBefore, backend.get(MANIFEST_PATH)!!.bytes)
+            assertEquals("无新快照上传", snapsBefore, backend.list(SNAPSHOTS_DIR).size)
+            assertTrue("坏快照未进已见集合（下次同步重试）", readSeen(dbC).isEmpty())
+        } finally {
+            dbC.close()
+        }
+    }
+
+    @Test
+    fun compaction_skipped_when_a_listed_snapshot_is_missing() = runTest {
+        // FIX-1 变体 B：清单快照文件缺失（GET 返回 null）→ 同变体 A，不得压实
+        prepareUnappliedSnapshotRepo(corruptSnapshot = false)
+        val snap = decodeManifest().latestSnapshots.single()
+        val masked = object : SyncBackend by backend {
+            override suspend fun get(path: String): FileWithEtag? =
+                if (path == "$ROOT/$snap") null else backend.get(path)
+        }
+        val manifestBefore = backend.get(MANIFEST_PATH)!!.bytes.copyOf()
+        val snapsBefore = backend.list(SNAPSHOTS_DIR).size
+
+        val dbC = newDb()
+        try {
+            assertEquals(
+                SyncEngine.SyncResult.Success,
+                SyncEngine(dbC, { masked }, passStore, "dev-c", settings = dbC.settingDao()).sync(),
+            )
+
+            assertArrayEquals("清单字节不变", manifestBefore, backend.get(MANIFEST_PATH)!!.bytes)
+            assertEquals("无新快照上传", snapsBefore, backend.list(SNAPSHOTS_DIR).size)
+            assertTrue(readSeen(dbC).isEmpty())
+        } finally {
+            dbC.close()
+        }
+    }
+
+    @Test
+    fun compaction_proceeds_when_listed_snapshot_is_intact() = runTest {
+        // 对照：快照完好时同一布置会压实（证明变体 A/B 的「不压实」确由快照前置拦截）
+        prepareUnappliedSnapshotRepo(corruptSnapshot = false)
+
+        val dbC = newDb()
+        try {
+            assertEquals(SyncEngine.SyncResult.Success, settingsEngine(dbC, "dev-c").sync())
+
+            val manifest = decodeManifest()
+            assertTrue("快照完好 → 压实发生: ${manifest.shards}", manifest.shards.isEmpty())
+            assertEquals(1, manifest.latestSnapshots.size)
+            assertEquals("C 经快照拿到基底数据", 1, dbC.transactionDao().allForBackup().size)
+        } finally {
+            dbC.close()
+        }
+    }
+
     // ---- ⑥ 格式门禁 ----
 
     @Test
