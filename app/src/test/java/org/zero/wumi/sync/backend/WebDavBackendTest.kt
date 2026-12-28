@@ -68,6 +68,22 @@ class WebDavBackendTest {
         assertNull(backend.get("/wumi/absent.enc"))
     }
 
+    /**
+     * 用户手输的服务地址多打了斜杠（如 `https://dav.jianguoyun.com/dav//wumi/`）：OkHttp 原样保留
+     * 路径里的空段，坚果云对含 `//` 的路径回 400 IllegalArgument「the nustore path is not valid」
+     * （2026-12-29 真云实测——真云 harness 的一处路径拼接 bug 正是以此暴露的）。后端把请求路径里
+     * 的连续斜杠折叠为单个，并顺手去掉手输地址首尾的空白。
+     */
+    @Test
+    fun request_path_collapses_redundant_slashes_from_base_url() = runTest {
+        val messy = WebDavBackend("  " + server.url("/dav//wumi/").toString() + "  ", "user", "pass")
+        server.enqueue(MockResponse().setResponseCode(404))
+
+        messy.get("/wumi/manifest.json.enc")
+
+        assertEquals("/dav/wumi/wumi/manifest.json.enc", server.takeRequest().path)
+    }
+
     @Test
     fun get_unexpected_status_throws_io_exception() = runTest {
         server.enqueue(MockResponse().setResponseCode(500))
@@ -141,6 +157,31 @@ class WebDavBackendTest {
         // 全新账号首次配置：PROPFIND 目录不存在 → 404。契约「目录不存在 ≡ 无子项」：返回空而非抛
         server.enqueue(MockResponse().setResponseCode(404))
         assertTrue(backend.list("/wumi/").isEmpty())
+    }
+
+    /**
+     * 坚果云对嵌套集合的 PROPFIND 自身条目 href **不带尾斜杠**（`/dav/wumi/ops`；顶层目录则带，
+     * `/dav/wumi/`——2026-12-29 真云实测）。自身过滤不能只靠「以 `/` 结尾」，须在去掉尾斜杠后
+     * 与请求路径比较，否则目录自身会以伪文件混进结果，违反「仅返回直接子文件」的契约。
+     */
+    @Test
+    fun list_filters_self_entry_whose_href_lacks_trailing_slash() = runTest {
+        val xml = """<?xml version="1.0" encoding="UTF-8"?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response>
+                <D:href>/dav/wumi/ops</D:href>
+                <D:propstat><D:prop><D:getetag>"dir-etag"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+              </D:response>
+              <D:response>
+                <D:href>/dav/wumi/ops/0001-abcd1234-0123456789abcdef.json.enc</D:href>
+                <D:propstat><D:prop><D:getetag>"f1"</D:getetag><D:getcontentlength>64</D:getcontentlength></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+              </D:response>
+            </D:multistatus>""".trimIndent()
+        server.enqueue(MockResponse().setResponseCode(207).setBody(xml).setHeader("Content-Type", "application/xml; charset=utf-8"))
+
+        val files = backend.list("/wumi/ops")
+
+        assertEquals(listOf("/wumi/ops/0001-abcd1234-0123456789abcdef.json.enc"), files.map { it.path })
     }
 
     @Test

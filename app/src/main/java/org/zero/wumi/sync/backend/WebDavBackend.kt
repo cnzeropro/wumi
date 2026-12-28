@@ -23,7 +23,9 @@ import org.xmlpull.v1.XmlPullParserFactory
  * 源码无 Android 依赖（JVM 可测）：PROPFIND 的 XML 用 org.xmlpull 拉式解析（Android 内置；
  * JVM 单测在 Robolectric 沙箱内取 KXmlParser 实现）；网络阻塞经 `Dispatchers.IO` 包裹。
  *
- * - 路径拼接：`baseUrl.trimEnd('/') + path`（path 恒以 `/` 开头；密文文件名 ASCII 安全，不做 URL 编码）。
+ * - 路径拼接：规范化后的 `baseUrl + path`（path 恒以 `/` 开头；密文文件名 ASCII 安全，不做 URL 编码）。
+ *   baseUrl 是设置页的自由输入，构造时去首尾空白与尾斜杠、折叠路径里的连续斜杠（坚果云对含 `//`
+ *   的路径回 400，真云实测）。
  * - [list] 返回的 [RemoteFile.path] 已剥去 baseUrl 的路径前缀（如 `/dav`），可直接回传 get/put；
  *   仅返回直接子文件——自身条目与以 `/` 结尾的子目录占位被过滤（同步模型是扁平文件集，无目录遍历需求）。
  * - ETag 降级：响应缺 `ETag` 头时以本地时间戳充数（CAS 退化为尽力而为，不阻塞同步主流程），
@@ -36,14 +38,21 @@ import org.xmlpull.v1.XmlPullParserFactory
  *   实例内部经 `newBuilder` 附加本实例凭据的 Basic Auth 拦截器。默认 15s 连接、30s 读取超时
  */
 class WebDavBackend(
-    private val baseUrl: String,
+    baseUrl: String,
     user: String,
     pass: String,
     baseClient: OkHttpClient = defaultBaseClient(),
 ) : SyncBackend {
 
+    /**
+     * 服务根地址（已按 [normalizeBaseUrl] 规范化）：去掉首尾空白与尾斜杠、折叠路径里的连续斜杠。
+     * 这个值来自设置页的自由输入，必须在这里兜住——带空白的地址会让下面的 [URI] 解析直接抛异常
+     * （后端构造不出来，同步每次都失败），含 `//` 的路径则被坚果云以 400 拒绝。
+     */
+    private val baseUrl: String = normalizeBaseUrl(baseUrl)
+
     /** baseUrl 的路径前缀（如 `/dav`，裸域名则为空串）：list 的 href 剥去它得到接口约定的绝对路径。 */
-    private val basePath: String = URI(baseUrl).path.trimEnd('/')
+    private val basePath: String = URI(this.baseUrl).path.trimEnd('/')
 
     /**
      * 实例客户端：`newBuilder` 复用 [baseClient] 的连接池与线程池（多账号实例不再各建池），
@@ -142,8 +151,13 @@ class WebDavBackend(
     /**
      * 解析 207 multistatus：命名空间感知下按 localName 匹配，天然兼容 `D:`/`d:`/无前缀写法；
      * 过滤自身条目与以 `/` 结尾的子目录占位，仅保留直接子文件。
+     *
+     * 自身条目的 href 带不带尾斜杠因服务器与目录层级而异——坚果云对顶层目录带（`/dav/wumi/`）、
+     * 对嵌套集合不带（`/dav/wumi/ops`，2026-12-29 真云实测）——所以比较时两边都去掉尾斜杠，
+     * 不能只靠「以 `/` 结尾」识别自身。
      */
     private fun parseMultistatus(xml: String, selfPath: String): List<RemoteFile> {
+        val self = selfPath.trimEnd('/')
         val parser = XmlPullParserFactory.newInstance()
             .apply { isNamespaceAware = true }
             .newPullParser()
@@ -164,7 +178,7 @@ class WebDavBackend(
                 XmlPullParser.END_TAG ->
                     if (parser.name == "response") {
                         val path = href?.let { remotePath(it) }
-                        if (path != null && path != selfPath && !path.endsWith("/")) {
+                        if (path != null && path.trimEnd('/') != self && !path.endsWith("/")) {
                             files += RemoteFile(path, etag, size)
                         }
                     }
@@ -198,8 +212,8 @@ class WebDavBackend(
         return text
     }
 
-    /** 拼接完整 URL：baseUrl 去尾 `/` + path。 */
-    private fun url(path: String): String = baseUrl.trimEnd('/') + path
+    /** 拼接完整 URL：规范化后的 baseUrl + path（path 恒以 `/` 开头）。 */
+    private fun url(path: String): String = baseUrl + path
 
     /** 同步执行请求并按 [transform] 映射响应；网络层失败（连接/超时/DNS 等）统一包成 [IOException]。 */
     private fun <T> exec(request: Request, transform: (Response) -> T): T {
@@ -252,6 +266,18 @@ class WebDavBackend(
 
         /** 服务端不回 ETag 头时的退化 ETag（本地时间戳）。 */
         private fun localEtag(): String = "local-${System.currentTimeMillis()}"
+
+        /**
+         * 规范化用户输入的服务根地址：去首尾空白与尾斜杠，并把路径里的连续斜杠折叠为单个
+         * （方案与主机部分不动）。OkHttp 会原样保留路径里的空段，而坚果云对含 `//` 的路径回
+         * 400 IllegalArgument「the nustore path is not valid」（2026-12-29 真云实测）。
+         */
+        private fun normalizeBaseUrl(raw: String): String {
+            val trimmed = raw.trim().trimEnd('/')
+            val schemeEnd = trimmed.indexOf("://") + 3
+            if (schemeEnd < 3) return trimmed // 无方案头：畸形地址交给上层按既有方式报错，不在此猜
+            return trimmed.substring(0, schemeEnd) + trimmed.substring(schemeEnd).replace("/{2,}".toRegex(), "/")
+        }
 
         /**
          * 无凭据基础客户端：15s 连接 / 30s 读取超时。DI 单例提供（SyncModule），多账号
