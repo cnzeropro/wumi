@@ -251,13 +251,15 @@ class SyncEngineTest {
         assertEquals(SyncEngine.SyncResult.Success, settingsEngine().sync())
 
         val manifest = decodeManifest()
-        // 片名全局唯一格式：ops/%04d-<dev8>-<rand4>.json.enc（随机后缀防计数回退撞名）
-        val shardPattern = Regex("""^ops/\d{4}-dev-a-[0-9a-f]{4}\.json\.enc$""")
+        // 片名全局唯一格式：ops/%04d-<dev8>-<rand16>.json.enc（随机后缀防计数回退撞名）；
+        // 后缀为 64 位（16 位小写十六进制，A0 加固）——16 比特时断开重连后每片约 1/65536
+        // 概率与自己旧的同号分片同名并覆盖它，正碰在「唯一性靠命名保证」的前提上
+        val shardPattern = Regex("""^ops/\d{4}-dev-a-[0-9a-f]{16}\.json\.enc$""")
         assertTrue("shards must not be empty", manifest.shards.isNotEmpty())
         manifest.shards.forEach {
             assertTrue("shard name must be globally-unique form: $it", shardPattern.matches(it))
         }
-        val snapPattern = Regex("""^snapshots/snap-\d+-dev-a-[0-9a-f]{4}\.json\.enc$""")
+        val snapPattern = Regex("""^snapshots/snap-\d+-dev-a-[0-9a-f]{16}\.json\.enc$""")
         assertEquals(1, manifest.latestSnapshots.size)
         assertTrue("snapshot name form: ${manifest.latestSnapshots.single()}", snapPattern.matches(manifest.latestSnapshots.single()))
         // 设备注册（加入时刻 = 注入 clock），outbox 清空
@@ -887,6 +889,24 @@ class SyncEngineTest {
     }
 
     // ---- ⑦ 计数回退不撞名 ----
+
+    @Test
+    fun random_suffix_is_16_lowercase_hex_and_names_embed_it() {
+        // A0 命名加固：随机后缀 64 位（16 位小写十六进制）。后缀是计数回退时唯一性的最后
+        // 兜底，长度不是装饰——16 比特时「断开重连后计数从头开始」每片约 1/65536 概率与
+        // 自己旧的同号分片同名并覆盖它（裸 PUT 无哨兵可挡），正碰在「唯一性靠命名保证」上
+        repeat(8) {
+            val suffix = SyncEngine.randomSuffix16()
+            assertEquals(16, suffix.length)
+            assertTrue(Regex("""^[0-9a-f]{16}$""").matches(suffix))
+        }
+        assertTrue(
+            SyncEngine.shardRelativePath(7, "dev2468a", "0123456789abcdef").endsWith("-0123456789abcdef.json.enc"),
+        )
+        assertTrue(
+            SyncEngine.snapshotRelativePath(1L, "dev2468a", "fedcba9876543210").endsWith("-fedcba9876543210.json.enc"),
+        )
+    }
 
     @Test
     fun push_seq_rollback_does_not_collide_with_existing_names() = runTest {

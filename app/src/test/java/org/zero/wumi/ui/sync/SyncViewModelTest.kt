@@ -171,7 +171,9 @@ class SyncViewModelTest {
         assertNull(db.settingDao().get(KEY_LAST_SYNC_AT))
         assertNull(db.settingDao().get(KEY_CONSUMED_SHARDS))
         assertNull(db.settingDao().get(KEY_SEEN_SNAPSHOTS))
-        assertNull(db.settingDao().get(KEY_PUSH_SEQ))
+        // pushSeq 是设备级单调计数（A0）：断开/换仓库均保留——清掉后重连从头计数，
+        // 片名唯一性就只剩随机后缀在兜底（spec §1.2、§1.7）
+        assertEquals("单调计数保留", "3", db.settingDao().get(KEY_PUSH_SEQ))
         // 对账义务是对云端仓库的义务（spec §1.7）：断开重连后首个会话仍须对账，履行完毕自行解除
         assertEquals("义务键保留至履行完毕", "true", db.settingDao().get(KEY_RECONCILE_PENDING))
         assertNull(passStore.pass)
@@ -230,7 +232,8 @@ class SyncViewModelTest {
         assertNull(db.settingDao().get(KEY_LAST_SYNC_AT))
         assertNull(db.settingDao().get(KEY_CONSUMED_SHARDS))
         assertNull(db.settingDao().get(KEY_SEEN_SNAPSHOTS))
-        assertNull(db.settingDao().get(KEY_PUSH_SEQ))
+        // pushSeq 换仓库同样保留（设备级单调计数，与连着哪个仓库无关）
+        assertEquals("单调计数保留", "3", db.settingDao().get(KEY_PUSH_SEQ))
         assertEquals("义务键保留（是对云端仓库的义务，与换库无关）", "true", db.settingDao().get(KEY_RECONCILE_PENDING))
     }
 

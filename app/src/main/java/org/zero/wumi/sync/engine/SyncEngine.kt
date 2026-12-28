@@ -647,7 +647,7 @@ class SyncEngine(
         val dev8 = deviceId.take(8)
         for (chunk in rows.entries.chunked(SHARD_MAX_ENTITIES)) {
             val seq = allocatePushSeq()
-            val relative = shardRelativePath(seq, dev8, randomSuffix4())
+            val relative = shardRelativePath(seq, dev8, randomSuffix16())
             val batch = OpBatch(seq.toInt(), deviceId, chunk.map { currentOps.getValue(it.key) })
             backend.put("$ROOT/$relative", encrypt(pass, SyncJson.encodeToString(batch)), null)
             newShards += relative
@@ -810,7 +810,7 @@ class SyncEngine(
      * 上传快照（唯一名裸 PUT，无覆盖风险故无重试）；返回仓内相对路径（manifest.latestSnapshots 值）。
      */
     private suspend fun putSnapshot(backend: SyncBackend, pass: CharArray, entities: List<OpEntity>): String {
-        val relative = snapshotRelativePath(clock(), deviceId.take(8), randomSuffix4())
+        val relative = snapshotRelativePath(clock(), deviceId.take(8), randomSuffix16())
         backend.put("$ROOT/$relative", encrypt(pass, SyncJson.encodeToString(Snapshot(entities))), null)
         return relative
     }
@@ -910,24 +910,29 @@ class SyncEngine(
         /** manifest 口令校验值的固定派生盐（跨设备确定性；与 KEK 盐不同源）。 */
         private val PASS_CHECK_SALT = "wumi-manifest-passcheck-v1".toByteArray(Charsets.UTF_8)
 
-        /** 片名随机后缀源（[randomSuffix4]）：恢复旧备份导致计数回退时兜底唯一性。 */
+        /** 片名随机后缀源（[randomSuffix16]）：恢复旧备份导致计数回退时兜底唯一性。 */
         private val shardRandom = SecureRandom()
 
         /**
-         * 分片仓内相对路径（纯函数，便于测试）：`ops/%04d-<dev8>-<rand4>.json.enc`。
+         * 分片仓内相对路径（纯函数，便于测试）：`ops/%04d-<dev8>-<rand16>.json.enc`。
          *
-         * 三段唯一性：`%04d` 本机递增计数、`dev8` 设备前缀（deviceId 前 8 位）、`rand4` 随机
+         * 三段唯一性：`%04d` 本机递增计数、`dev8` 设备前缀（deviceId 前 8 位）、`rand16` 随机
          * 后缀——**随机后缀是必需的**：恢复旧备份会让计数回退，仅靠「设备 + 计数」会与自己的
          * 旧分片同名并覆盖它（覆盖型服务器上无哨兵可挡）。
          */
-        fun shardRelativePath(seq: Long, dev8: String, rand4: String): String =
-            "$OPS_DIR_RELATIVE/" + seq.toString().padStart(4, '0') + "-$dev8-$rand4.json.enc"
+        fun shardRelativePath(seq: Long, dev8: String, rand16: String): String =
+            "$OPS_DIR_RELATIVE/" + seq.toString().padStart(4, '0') + "-$dev8-$rand16.json.enc"
 
-        /** 快照仓内相对路径（纯函数，便于测试）：`snapshots/snap-<millis>-<dev8>-<rand4>.json.enc`。 */
-        fun snapshotRelativePath(millis: Long, dev8: String, rand4: String): String =
-            "$SNAPSHOTS_DIR_RELATIVE/snap-$millis-$dev8-$rand4.json.enc"
+        /** 快照仓内相对路径（纯函数，便于测试）：`snapshots/snap-<millis>-<dev8>-<rand16>.json.enc`。 */
+        fun snapshotRelativePath(millis: Long, dev8: String, rand16: String): String =
+            "$SNAPSHOTS_DIR_RELATIVE/snap-$millis-$dev8-$rand16.json.enc"
 
-        /** 4 位小写十六进制随机后缀（SecureRandom；Locale.ROOT 防本地化数字形变）。 */
-        fun randomSuffix4(): String = String.format(Locale.ROOT, "%04x", shardRandom.nextInt(0x10000))
+        /**
+         * 16 位小写十六进制随机后缀（64 比特，SecureRandom；Locale.ROOT 防本地化数字形变）。
+         *
+         * 后缀长度不是装饰（A0 加固）：分片是裸 PUT，唯一性全靠命名——`%016x` 对任意 Long
+         * （含负数，按二补码无符号输出）恒为 16 字符，无需截断补齐。
+         */
+        fun randomSuffix16(): String = String.format(Locale.ROOT, "%016x", shardRandom.nextLong())
     }
 }

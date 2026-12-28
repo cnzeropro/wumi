@@ -65,7 +65,7 @@ data class OpEntity(
 )
 
 /**
- * 一次推送的 ops 分片。全局唯一性由文件名承载（`ops/%04d-<dev8>-<rand4>.json.enc`，
+ * 一次推送的 ops 分片。全局唯一性由文件名承载（`ops/%04d-<dev8>-<rand16>.json.enc`，
  * 见 [SyncEngine]）；[seq] 仅作批内可读排序，不参与唯一性与消费进度（v2 起进度按路径集合记账）。
  */
 @Serializable

@@ -21,7 +21,6 @@ import org.zero.wumi.di.KEY_SYNC_URL
 import org.zero.wumi.di.KEY_SYNC_USER
 import org.zero.wumi.sync.crypto.PassStore
 import org.zero.wumi.sync.engine.KEY_CONSUMED_SHARDS
-import org.zero.wumi.sync.engine.KEY_PUSH_SEQ
 import org.zero.wumi.sync.engine.KEY_RECONCILE_PENDING
 import org.zero.wumi.sync.engine.KEY_SEEN_SNAPSHOTS
 import org.zero.wumi.sync.engine.SyncEngine
@@ -113,8 +112,9 @@ class SyncViewModel @Inject constructor(
      * 保存并测试连接：三键落 settings + 口令填了才存（留空不变）→ 引擎探测（后端按
      * 刚保存的 settings 现场构造）→ Snackbar 报告可达性。
      * 服务器地址或账号变了，说明换了一个仓库：上一个仓库的「上次同步」时间不再有意义，清掉以免状态卡误导；
-     * 消费进度三键（consumedShards/seenSnapshots/pushSeq）同样清除——上一个仓库的进度对新仓库
-     * 没有意义（spec §1.7）。对账义务键**保留**：它是对云端仓库的义务，与换库无关，履行完毕自行解除。
+     * 消费进度两键（consumedShards/seenSnapshots）同样清除——上一个仓库的进度对新仓库没有意义
+     * （spec §1.7）。对账义务键与 pushSeq **保留**：前者是对云端仓库的义务，与换库无关，履行完毕自行
+     * 解除；后者是设备级单调计数（A0 加固），清掉后重连从头计数，片名唯一性就只剩随机后缀在兜底。
      */
     fun saveAndTest(): Job = viewModelScope.launch {
         userActed = true
@@ -133,7 +133,6 @@ class SyncViewModel @Inject constructor(
                 settingDao.delete(KEY_LAST_SYNC_AT)
                 settingDao.delete(KEY_CONSUMED_SHARDS)
                 settingDao.delete(KEY_SEEN_SNAPSHOTS)
-                settingDao.delete(KEY_PUSH_SEQ)
                 _status.value = _status.value.copy(lastSyncAt = null, error = null)
             }
             settingDao.put(SettingEntity(KEY_SYNC_URL, newUrl))
@@ -182,10 +181,11 @@ class SyncViewModel @Inject constructor(
     }
 
     /**
-     * 断开并清除本机配置：清同步四键 + 本机进度态三键（v0.4：consumedShards/seenSnapshots/
-     * pushSeq——重连同一仓库会全量重拉并对齐，进度留着只会误导）+ 忘记口令 + 取消 6h 周期
-     * 任务 + 引擎状态复位（角标回隐藏）。**对账义务键（reconcilePending）不清**（spec §1.7）：
-     * 它是对云端仓库的义务，断开重连后首个会话仍须对账，履行完毕自行解除。
+     * 断开并清除本机配置：清同步四键 + 消费进度两键（consumedShards/seenSnapshots——重连同一
+     * 仓库会全量重拉并对齐，进度留着只会误导）+ 忘记口令 + 取消 6h 周期任务 + 引擎状态复位
+     * （角标回隐藏）。**对账义务键（reconcilePending）与 pushSeq 不清**（spec §1.7）：前者是对
+     * 云端仓库的义务，断开重连后首个会话仍须对账，履行完毕自行解除；后者是设备级单调计数
+     * （A0 加固），清掉后重连从头计数，片名唯一性就只剩随机后缀在兜底。
      */
     fun disconnect(): Job = viewModelScope.launch {
         userActed = true
@@ -195,7 +195,6 @@ class SyncViewModel @Inject constructor(
         settingDao.delete(KEY_LAST_SYNC_AT)
         settingDao.delete(KEY_CONSUMED_SHARDS)
         settingDao.delete(KEY_SEEN_SNAPSHOTS)
-        settingDao.delete(KEY_PUSH_SEQ)
         passStore.clear()
         applyPeriodicSync(context, settingDao) // syncUrl 已清 → 周期任务取消
         engine.resetState()
