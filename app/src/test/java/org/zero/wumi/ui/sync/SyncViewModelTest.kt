@@ -16,6 +16,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -50,6 +51,9 @@ class SyncViewModelTest {
     private lateinit var db: WumiDatabase
     private lateinit var passStore: FakePassStore
     private lateinit var backend: InMemoryWebDav
+
+    /** 提为字段：newVm 共享同一引擎实例，断言状态卡回显时取的就是 VM 持有的那个。 */
+    private lateinit var engine: SyncEngine
     private lateinit var vm: SyncViewModel
 
     /** 口令假存储：绕开 Keystore 设备 API，记录 save/clear 结果供断言。 */
@@ -73,6 +77,7 @@ class SyncViewModelTest {
         db = Room.inMemoryDatabaseBuilder(context, WumiDatabase::class.java).allowMainThreadQueries().build()
         passStore = FakePassStore(null)
         backend = InMemoryWebDav()
+        engine = SyncEngine(db, { backend }, passStore, "dev-test")
         vm = newVm()
     }
 
@@ -85,7 +90,7 @@ class SyncViewModelTest {
     private fun newVm(): SyncViewModel = SyncViewModel(
         settingDao = db.settingDao(),
         passStore = passStore,
-        engine = SyncEngine(db, { backend }, passStore, "dev-test"),
+        engine = engine,
         context = ApplicationProvider.getApplicationContext(),
     )
 
@@ -190,5 +195,21 @@ class SyncViewModelTest {
         vm.saveAndTest().join()
 
         assertEquals("123", db.settingDao().get(KEY_LAST_SYNC_AT))
+    }
+
+    @Test
+    fun syncNow_success_reflects_engine_last_ok_at() = runTest(dispatcher) {
+        advanceUntilIdle()
+        vm.fillForm()
+        vm.saveAndTest().join()
+        assertEquals("连接成功", nextMessage()) // 先消费保存时的提示，避免断言吃到旧消息
+
+        // 同步成功：状态卡「上次同步」必须与引擎状态的 lastOkAt 同源（KEY_LAST_SYNC_AT 只由引擎写）
+        vm.syncNow().join()
+
+        val lastOk = engine.syncState.value.lastOkAt
+        assertNotNull("同步成功后引擎应有 lastOkAt", lastOk)
+        assertEquals(lastOk, vm.status.value.lastSyncAt)
+        assertNull(vm.status.value.error)
     }
 }
