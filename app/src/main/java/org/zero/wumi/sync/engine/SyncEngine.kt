@@ -107,7 +107,9 @@ private class SamplingBackend(private val inner: SyncBackend) : SyncBackend by i
  * 会话流程（单一路径，首初始化不设特殊收尾）：
  * ① GET manifest；不存在 → 首初始化：建目录，快照与 outbox 分片一律唯一名**裸 PUT**
  *   （名字含设备前缀 + 本机计数 + 随机后缀，物理不可覆盖），随后 create-only 试写清单；
- * ② 读到清单 → 解码 → `repoVersion < 2` 门禁（旧格式明确拒绝，不做迁移）→ passCheck 口令闸；
+ * ② 读到清单 → 解码 → 版本门禁**双向**（`repoVersion != [REPO_VERSION]` 一律拒绝且不拉取、
+ *   不上传、不改云端：更旧提示清空重配，更新提示升级 App——更高版本放行会让本机把它不
+ *   认识的表 / 字段以降级形态固化进快照与清单，spec §1.3）→ passCheck 口令闸；
  * ③ 对账（仅负有义务时，见 [KEY_RECONCILE_PENDING]）：列 ops/ 与 snapshots/ 目录，清单之外
  *   的文件 = 可能被本机盲写抹掉的登记，重新登记回清单；
  * ④ 拉取合并：清单片 ∪ 对账孤儿 − 本机已见集合 − 已放弃文件 − 本会话已失败文件（并排除
@@ -268,7 +270,8 @@ class SyncEngine(
      * 服务端限流（[ServerBusyException]）→ [SyncResult.Failed]（busyCount 递增驱动退避，成功后清零）；
      * 其余非预期异常 → [SyncResult.Failed]（固定中文文案，Log.e 记录细节）；
      * 分片损坏（GCM 失败/JSON 畸形）→ 跳过该片继续，不致整体失败（spec §5）；
-     * 旧格式仓库（repoVersion < 2）→ [SyncResult.Failed]（明确提示清空重配，不拉取不上传）。
+     * 版本不符仓库（repoVersion != [REPO_VERSION]，spec §1.3 双向门禁：更旧提示清空重配、
+     * 更新提示升级 App）→ [SyncResult.Failed]（不拉取不上传不改云端）。
      *
      * 状态流（Task 11）：进入即置 SYNCING；终态落 OK（同时把最近同步时间写回 settings，
      * 自动触发场景的唯一定期落点，设置页/角标共享）/ OFFLINE / FAILED+reason；取消则回 IDLE。
@@ -463,10 +466,17 @@ class SyncEngine(
                 continue // 登记（含并发被覆盖的情形）交给下一轮常规路径
             }
 
-            // ② 门禁：旧格式明确拒绝（不拉取、不上传）；口令闸（GCM 失败由外层映射「口令错误」）
+            // ② 门禁（双向，spec §1.3）：repoVersion != REPO_VERSION 一律拒绝——不拉取、不上传、
+            //    不改云端。更高版本同样拒绝：旧版本 App 继续读写会把它不认识的表 / 字段以降级
+            //    形态（丢弃）固化进快照与清单，压实后那部分数据对所有新设备永久不可见；
+            //    口令闸在后（GCM 失败由外层映射「口令错误」）
             val manifest = decodeManifest(pass, file.bytes)
-            if (manifest.repoVersion < 2) {
-                return SyncResult.Failed("仓库格式过旧，请清空云端同步目录后重新配置")
+            if (manifest.repoVersion != REPO_VERSION) {
+                return if (manifest.repoVersion < REPO_VERSION) {
+                    SyncResult.Failed("仓库格式过旧，请清空云端同步目录后重新配置")
+                } else {
+                    SyncResult.Failed("仓库格式较新，请先将本应用升级到最新版本")
+                }
             }
             if (manifest.passCheck != passCheckOf(pass)) return SyncResult.Failed("口令错误")
 

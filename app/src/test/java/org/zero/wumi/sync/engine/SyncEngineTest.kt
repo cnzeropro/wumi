@@ -888,6 +888,32 @@ class SyncEngineTest {
         assertArrayEquals("云端清单字节不变", manifestBefore, backend.get(MANIFEST_PATH)!!.bytes)
     }
 
+    @Test
+    fun newer_repo_version_is_rejected_without_touching_anything() = runTest {
+        // 门禁双向（spec §1.3）：更高版本仓库同样拒绝——旧版本 App 继续读写会把它不认识的
+        // 表 / 字段以降级形态（丢弃）固化进快照与清单，压实后那部分数据对所有新设备永久
+        // 不可见。本地预置待推 outbox 行，更能说明「不上传」
+        val newerJson = """
+            {"repoVersion":3,"shards":[],"latestSnapshots":[],"devices":{"future-dev":5},"passCheck":"whatever"}
+        """.trimIndent()
+        backend.put(MANIFEST_PATH, encryptForCloud(newerJson), null)
+        val seeded = seedTx(2500)
+        val manifestBefore = backend.get(MANIFEST_PATH)!!.bytes.copyOf()
+        val opsBefore = backend.list(OPS_DIR).size
+        val snapsBefore = backend.list(SNAPSHOTS_DIR).size
+        val txCount = db.transactionDao().allForBackup().size
+        val outboxIds = db.outboxDao().pending().map { it.seq }
+
+        val result = settingsEngine().sync()
+
+        assertEquals(SyncEngine.SyncResult.Failed("仓库格式较新，请先将本应用升级到最新版本"), result)
+        assertEquals("本地数据未被改动", txCount, db.transactionDao().allForBackup().size)
+        assertEquals("outbox 未被改动（不上传）", outboxIds, db.outboxDao().pending().map { it.seq })
+        assertArrayEquals("云端清单字节不变", manifestBefore, backend.get(MANIFEST_PATH)!!.bytes)
+        assertEquals("云端没有新增分片", opsBefore, backend.list(OPS_DIR).size)
+        assertEquals("云端没有新增快照", snapsBefore, backend.list(SNAPSHOTS_DIR).size)
+    }
+
     // ---- ⑦ 计数回退不撞名 ----
 
     @Test

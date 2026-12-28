@@ -33,6 +33,14 @@ import org.zero.wumi.data.local.entity.TransactionEntity
 val SyncJson: Json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
 
 /**
+ * 当前引擎读写的仓库清单格式版本（spec §1.3）：[Manifest.repoVersion] 的默认值与
+ * [SyncEngine] 的版本门禁共用同一常量，避免两处魔数漂移。门禁是**双向**的——
+ * `repoVersion != REPO_VERSION` 一律拒绝读写：更高版本放行会让旧版本 App 把它不认识的
+ * 表 / 字段以降级形态（丢弃）固化进快照与清单（§4 开发纪律：repoVersion 是唯一的兼容性开关）。
+ */
+const val REPO_VERSION = 2
+
+/**
  * 云端仓库清单 v2。If-Match 乐观锁载体，云端仓库的唯一事实源：现存哪些分片与快照、有哪些设备。
  *
  * v2 起以「路径清单登记」替代 v1 的整数水位：坚果云不支持 `If-None-Match: *` 的仅创建语义
@@ -42,7 +50,8 @@ val SyncJson: Json = Json { encodeDefaults = true; ignoreUnknownKeys = true }
  */
 @Serializable
 data class Manifest(
-    val repoVersion: Int = 2,
+    /** 仓库格式版本：唯一合法值为 [REPO_VERSION]，门禁双向拒绝其余一切值（spec §1.3）。 */
+    val repoVersion: Int = REPO_VERSION,
     /** 仓库现存分片的仓内相对路径清单（追加式；压实后清空）。 */
     val shards: List<String> = emptyList(),
     /** 有效快照的仓内相对路径清单（首初始化/压实时写入；并发首初始化可暂存多个，压实收敛为单个）。 */
