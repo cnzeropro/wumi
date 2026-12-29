@@ -18,8 +18,11 @@ import org.robolectric.annotation.Config
 import org.zero.wumi.data.local.WumiDatabase
 import org.zero.wumi.data.local.entity.AccountEntity
 import org.zero.wumi.data.local.entity.AccountType
+import org.zero.wumi.data.local.entity.CategoryEntity
 import org.zero.wumi.data.local.entity.CurrencyEntity
 import org.zero.wumi.data.local.entity.SettingEntity
+import org.zero.wumi.data.local.entity.TransactionEntity
+import org.zero.wumi.data.local.entity.TxType
 import org.zero.wumi.di.KEY_LAST_SYNC_AT
 import org.zero.wumi.di.KEY_SYNC_DAV_PASS
 import org.zero.wumi.sync.crypto.AndroidPassStore
@@ -30,6 +33,7 @@ import org.zero.wumi.sync.engine.KEY_RECONCILE_PENDING
 import org.zero.wumi.sync.engine.KEY_SEEN_SNAPSHOTS
 import org.zero.wumi.sync.engine.KEY_UNREADABLE_FAILURES
 import org.zero.wumi.time.KEY_CLOCK_OFFSET_MS
+import org.zero.wumi.time.KEY_NOW_FLOOR_MS
 import org.zero.wumi.time.NowProvider
 import org.zero.wumi.util.uuid7
 import java.io.File
@@ -206,6 +210,7 @@ class BackupManagerTest {
         db.settingDao().put(SettingEntity(AndroidPassStore.KEY_PASS_SALT, "salt-b64"))
         db.settingDao().put(SettingEntity(AndroidPassStore.KEY_PASS_CHECK, "check-b64"))
         db.settingDao().put(SettingEntity("clockOffsetMs", "987654321"))   // 本机钟差（v0.4 对时），同属本机态
+        db.settingDao().put(SettingEntity(KEY_NOW_FLOOR_MS, "123456789"))   // 时间源单调下限（终审 I-1），同口径
         db.settingDao().put(SettingEntity(KEY_CONSUMED_SHARDS, """["ops/0001-a-1234.json.enc"]"""))   // v0.4 进度态
         db.settingDao().put(SettingEntity(KEY_SEEN_SNAPSHOTS, """["snapshots/snap-1-a-1234.json.enc"]"""))
         db.settingDao().put(SettingEntity(KEY_PUSH_SEQ, "7"))
@@ -222,6 +227,7 @@ class BackupManagerTest {
         assertFalse(text.contains("\"passStoreSalt\""))
         assertFalse(text.contains("\"passCheck\""))
         assertFalse(text.contains("\"clockOffsetMs\""))
+        assertFalse(text.contains("\"nowFloorMs\""))
         assertFalse(text.contains("\"consumedShards\""))
         assertFalse(text.contains("\"seenSnapshots\""))
         assertFalse(text.contains("\"pushSeq\""))
@@ -247,6 +253,7 @@ class BackupManagerTest {
         db.settingDao().put(SettingEntity(KEY_PUSH_SEQ, "7"))
         db.settingDao().put(SettingEntity(KEY_RECONCILE_PENDING, "true"))
         db.settingDao().put(SettingEntity(KEY_CLOCK_OFFSET_MS, "987654321"))
+        db.settingDao().put(SettingEntity(KEY_NOW_FLOOR_MS, "123456789"))
         db.settingDao().put(SettingEntity(KEY_UNREADABLE_FAILURES, """{"ops/0002-b-bad.json.enc":2}"""))
         db.settingDao().put(SettingEntity(KEY_ABANDONED_FILES, """["ops/0002-b-bad.json.enc"]"""))
 
@@ -259,6 +266,7 @@ class BackupManagerTest {
         assertEquals("7", db.settingDao().get(KEY_PUSH_SEQ))
         assertEquals("true", db.settingDao().get(KEY_RECONCILE_PENDING))
         assertEquals("987654321", db.settingDao().get(KEY_CLOCK_OFFSET_MS))
+        assertEquals("单调下限保留（本机的钟，与 clockOffsetMs 同口径）", "123456789", db.settingDao().get(KEY_NOW_FLOOR_MS))
         // 不可读文件两键保留（§4：描述云端文件的可读性，与本地数据无关）
         assertEquals("""{"ops/0002-b-bad.json.enc":2}""", db.settingDao().get(KEY_UNREADABLE_FAILURES))
         assertEquals("""["ops/0002-b-bad.json.enc"]""", db.settingDao().get(KEY_ABANDONED_FILES))
@@ -267,8 +275,8 @@ class BackupManagerTest {
     @Test
     fun restore_keeps_local_identity_and_sync_settings() = runTest {
         // F-1：备份（模拟旧版本 App 全表入文件）里的他机身份/凭据不得覆盖本机现值；
-        // 业务数据与业务 settings 照常恢复
-        db.settingDao().put(SettingEntity("deviceId", "dev-local"))
+        // 业务数据与业务 settings 照常恢复。设备身份自 v0.4 起只存于 SharedPreferences，
+        // Room 不该出现 deviceId 键（终审 B Minor 5：恢复不再往 Room 回写兜底身份）
         db.settingDao().put(SettingEntity(KEY_SYNC_DAV_PASS, "local-dav-pass"))
         db.settingDao().put(SettingEntity(AndroidPassStore.KEY_SYNC_PASS_ENC, "local-enc"))
 
@@ -300,10 +308,11 @@ class BackupManagerTest {
         val f = File(dir, "wumi-backup-foreign.json").apply { writeText(foreign) }
         mgr.restoreFrom(f)
 
-        // 本机身份与同步配置原样保留（他机值没有进来）
-        assertEquals("dev-local", db.settingDao().get("deviceId"))
+        // 本机同步配置原样保留（他机值没有进来）
         assertEquals("local-dav-pass", db.settingDao().get(KEY_SYNC_DAV_PASS))
         assertEquals("local-enc", db.settingDao().get(AndroidPassStore.KEY_SYNC_PASS_ENC))
+        // 身份在 SP、Room 不该出现该键：他机的 deviceId 被滤除，本机也无残留（不再有兜底回写）
+        assertNull(db.settingDao().get("deviceId"))
         // 本机原先为 null 的键保持缺失（他机的校验盐/校验值不进来）
         assertEquals(null, db.settingDao().get(AndroidPassStore.KEY_PASS_SALT))
         assertEquals(null, db.settingDao().get(AndroidPassStore.KEY_PASS_CHECK))
@@ -314,9 +323,9 @@ class BackupManagerTest {
     }
 
     @Test
-    fun restore_seeds_device_id_when_missing() = runTest {
-        // F-1 兜底：本机 settings 原本没有 deviceId 时，恢复后以构造注入的 deviceId 补上
-        //（保证设备身份必在），且备份里他机的 deviceId 不会覆盖进来
+    fun restore_does_not_write_device_id_back_into_room() = runTest {
+        // v0.4 语义（终审 B Minor 5）：身份已迁 SharedPreferences、Room 键已由 DatabaseModule
+        // 迁移删除——恢复（即使本机 Room 原无该键、备份里带他机值）不得在 Room 复活该键
         val foreign = """
             {
               "formatVersion": 2,
@@ -332,6 +341,52 @@ class BackupManagerTest {
         """.trimIndent()
         val f = File(dir, "wumi-backup-foreign-no-local-id.json").apply { writeText(foreign) }
         mgr.restoreFrom(f)
-        assertEquals(dev, db.settingDao().get("deviceId"))
+        assertNull("Room 不出现 deviceId（他机的没进来，兜底也不写）", db.settingDao().get("deviceId"))
+    }
+
+    @Test
+    fun restore_reenqueues_all_backup_rows_into_outbox() = runTest {
+        // spec §1.7「恢复备份的完整语义」：outbox 随清库被清空，而已注册设备不触发
+        // 「未注册即广播」——备份的全部行（四类）必须重新入队，从未上云的行才能传播
+        db.accountDao().upsert(
+            AccountEntity(
+                id = uuid7(), name = "现金", emoji = "💵", currency = "CNY",
+                initialBalanceMinor = 0, type = AccountType.CASH,
+                createdAt = 1L, updatedAt = 1L, deviceId = dev,
+            ),
+        )
+        db.categoryDao().upsert(
+            CategoryEntity(
+                id = "cat-1", parentId = null, type = 0, name = "餐饮", emoji = "🍜",
+                sortOrder = 0, archivedAt = null, createdAt = 1, updatedAt = 1, deletedAt = null, deviceId = dev,
+            ),
+        )
+        db.currencyDao().upsertAll(
+            listOf(
+                CurrencyEntity(
+                    code = "USD", name = "美元", symbol = "$", decimals = 2, rateToBase = "7.12",
+                    rateUpdatedAt = 1L, id = uuid7(), createdAt = 1L, updatedAt = 1L, deviceId = dev,
+                ),
+            ),
+        )
+        db.transactionDao().insert(
+            TransactionEntity(
+                "tx-1", TxType.EXPENSE, 100, "CNY", null, 100, "acc-seed", null, "cat-1",
+                1, "午饭", createdAt = 1, updatedAt = 1, deletedAt = null, deviceId = dev,
+            ),
+        )
+        val f = mgr.backupNow()
+        db.clearAllTables()
+        assertEquals(0, db.outboxDao().pending().size)
+
+        mgr.restoreFrom(f)
+
+        val outbox = db.outboxDao().pending()
+        assertEquals("备份四类行全部入队", 4, outbox.size)
+        assertEquals(
+            mapOf("account" to 1, "category" to 1, "transaction" to 1, "currency" to 1),
+            outbox.groupingBy { it.entityType }.eachCount(),
+        )
+        assertTrue("币种的 recordId 是 code", outbox.any { it.entityType == "currency" && it.recordId == "USD" })
     }
 }

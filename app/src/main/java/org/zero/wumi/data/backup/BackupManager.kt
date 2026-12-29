@@ -13,6 +13,7 @@ import org.zero.wumi.data.local.WumiDatabase
 import org.zero.wumi.data.local.entity.AccountEntity
 import org.zero.wumi.data.local.entity.CategoryEntity
 import org.zero.wumi.data.local.entity.CurrencyEntity
+import org.zero.wumi.data.local.entity.OutboxEntity
 import org.zero.wumi.data.local.entity.SettingEntity
 import org.zero.wumi.data.local.entity.TransactionEntity
 import org.zero.wumi.di.KEY_SYNC_DAV_PASS
@@ -24,6 +25,7 @@ import org.zero.wumi.sync.engine.KEY_RECONCILE_PENDING
 import org.zero.wumi.sync.engine.KEY_SEEN_SNAPSHOTS
 import org.zero.wumi.sync.engine.KEY_UNREADABLE_FAILURES
 import org.zero.wumi.time.KEY_CLOCK_OFFSET_MS
+import org.zero.wumi.time.KEY_NOW_FLOOR_MS
 import org.zero.wumi.time.NowProvider
 import java.io.File
 import java.time.LocalDateTime
@@ -40,6 +42,7 @@ private const val DEVICE_ID_SETTING_KEY = "deviceId"
  *   校验值）：设备私有秘密，随 JSON 导出/滚动备份离开设备即扩大泄露面
  *   （passCheck/passStoreSalt 是加密口令的离线验证材料）；
  * - `clockOffsetMs`：本机钟相对服务器钟的对时偏移（v0.4），随备份走会让本机偏移错套他机时钟；
+ * - `nowFloorMs`：时间源单调下限（终审 I-1），同属「本机的钟」的属性，口径与 `clockOffsetMs` 一致；
  * - 同步进度态四键（v0.4 manifest v2）：`consumedShards`/`seenSnapshots`/`pushSeq`/
  *   `reconcilePending`；
  * - 不可读文件两键（v0.4 spec §4）：`unreadableFailures`/`abandonedFiles`——描述云端文件的
@@ -57,9 +60,10 @@ private val DEVICE_LOCAL_SETTINGS_KEYS = setOf(
     AndroidPassStore.KEY_PASS_SALT,
     AndroidPassStore.KEY_PASS_CHECK,
     KEY_SYNC_DAV_PASS,
-    // 对时偏移是「本机钟相对服务器钟」的差值（v0.4 Task 4）：随备份走到他机会把 A 机偏移
-    // 套到 B 机钟上；恢复时保留本机现值，下次同步会重新采样校正
+    // 对时偏移与单调下限是「本机钟相对服务器钟」的属性（v0.4 Task 4 / 终审 I-1）：随备份走到
+    // 他机会把 A 机偏移套到 B 机钟上；恢复时保留本机现值，下次同步会重新采样校正
     KEY_CLOCK_OFFSET_MS,
+    KEY_NOW_FLOOR_MS,
     // 同步进度态（v0.4 manifest v2）：进度随本机数据走、义务与计数随本机行为走，均不得
     // 随备份迁移；恢复时的差异处理见 restoreFrom
     KEY_CONSUMED_SHARDS,
@@ -158,9 +162,10 @@ class BackupManager(
      * 用户删光币种（留墓碑）后恢复不会被重新种回。
      *
      * 本机态键（[DEVICE_LOCAL_SETTINGS_KEYS]）不随备份走，但 clearAllTables 会连带清掉——
-     * 清库前先读出本机现值，回填后原样写回：同机恢复设备身份与同步配置不变；异机恢复保留
-     * 本机值、备份来源设备的值不覆盖进来（旧版本备份文件里残留的本机态键同样滤除）；
-     * `deviceId` 读出为 null 时以构造注入的 deviceId 兜底，保证恢复后设备身份必在。
+     * 清库前先读出本机现值，回填后原样写回：同机恢复同步配置不变；异机恢复保留
+     * 本机值、备份来源设备的值不覆盖进来（旧版本备份文件里残留的本机态键同样滤除）。
+     * 设备身份（`deviceId`）自 v0.4 起只存于 SharedPreferences，恢复不往 Room 回写该键
+     * （终审 B Minor 5：旧兜底每次恢复都会复活一个无人读取的 Room 孤儿键）。
      *
      * **消费进度归零（本机态「恢复时保留」的唯一例外）**：`consumedShards`/`seenSnapshots`
      * 在回填完成后删除（缺失即空集）。进度描述「本机数据已消费到同步线的哪个位置」，数据被
@@ -170,6 +175,12 @@ class BackupManager(
      * 数据就从同步线上消失。归零后的语义结论：恢复 = 本地数据回滚到备份；下次同步按 LWW
      * 重新对齐同步线（已同步过的变更会回来，未同步过的变更被干净撤销）。`pushSeq`（单调
      * 计数，随机后缀兜底唯一性）与 `reconcilePending`（对云端清单的义务，与本地数据无关）照旧保留。
+     *
+     * **备份的全部行重新入 outbox（spec §1.7「恢复备份的完整语义」，终审 B Minor 6）**：
+     * outbox 随 `clearAllTables()` 一并清空，而已注册的设备不会触发「未注册即广播」——备份里
+     * 从未上云的行（拍备份时的待传变更）若不补队列就只留本机。重新入队后下次同步既按进度
+     * 归零全量重拉，又把备份内容重放一遍：云端已有的更新版本按 LWW 胜出（不覆盖、不复活
+     * 已删数据），从未上云的行得以传播。queuedAt 统一取恢复时刻（[NowProvider.now]）。
      *
      * **调用方必须保证恢复期间没有在途同步会话**（先等会话结束、再暂停新会话——spec §1.7
      * 已知约束）：本方法与 SyncEngine 会话之间没有互斥，若恢复落在某个会话的中途，该会话
@@ -198,13 +209,17 @@ class BackupManager(
                 DEVICE_LOCAL_SETTINGS_KEYS.forEach { key ->
                     localValues[key]?.let { db.settingDao().put(SettingEntity(key, it)) }
                 }
-                // deviceId 兜底：本机原无（理论不可达，首启即生成）时以注入的 deviceId 补上
-                if (localValues[DEVICE_ID_SETTING_KEY] == null) {
-                    db.settingDao().put(SettingEntity(DEVICE_ID_SETTING_KEY, deviceId))
-                }
                 // 消费进度归零（见 KDoc「消费进度归零」段）：数据已回滚，进度必须一并作废
                 db.settingDao().delete(KEY_CONSUMED_SHARDS)
                 db.settingDao().delete(KEY_SEEN_SNAPSHOTS)
+                // 备份的全部行重新入 outbox（见 KDoc「备份的全部行重新入 outbox」段）：
+                // entityType 与引擎约定同域（account/category/transaction/currency，币种的
+                // recordId 是 code）；queuedAt 取恢复时刻，与各仓库「每操作一次 now 复用」口径一致
+                val queuedAt = nowProvider.now()
+                data.accounts.forEach { db.outboxDao().enqueue(OutboxEntity(entityType = "account", recordId = it.id, queuedAt = queuedAt)) }
+                data.categories.forEach { db.outboxDao().enqueue(OutboxEntity(entityType = "category", recordId = it.id, queuedAt = queuedAt)) }
+                data.transactions.forEach { db.outboxDao().enqueue(OutboxEntity(entityType = "transaction", recordId = it.id, queuedAt = queuedAt)) }
+                data.currencies.forEach { db.outboxDao().enqueue(OutboxEntity(entityType = "currency", recordId = it.code, queuedAt = queuedAt)) }
             }
             if (db.currencyDao().countAll() == 0L) {
                 // 兜底种子时间戳走注入的统一时间源（对时偏移随种子落到同步基因，与

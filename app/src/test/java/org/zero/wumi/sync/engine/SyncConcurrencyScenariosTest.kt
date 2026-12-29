@@ -425,7 +425,7 @@ class SyncConcurrencyScenariosTest {
             dbA.outboxDao().enqueue(OutboxEntity(entityType = "transaction", recordId = u.id, queuedAt = t1))
             assertEquals(SyncEngine.SyncResult.Success, engineA1.sync())
 
-            // B 恢复旧备份：本地回到 t 活行 @T0、u v1 @T0（outbox 不在备份里，恢复后为空）
+            // B 恢复旧备份：本地回到 t 活行 @T0、u v1 @T0（备份里的行按 spec §1.7 重新入 outbox）
             BackupManager(dbB, dir, "dev-b").restoreFrom(oldBackup)
             assertNull("恢复后 t 回到活行", dbB.transactionDao().getById(t.id)!!.deletedAt)
 
