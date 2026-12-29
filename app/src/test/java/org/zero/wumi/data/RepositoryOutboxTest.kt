@@ -19,7 +19,9 @@ import org.zero.wumi.data.local.dao.OutboxDao
 import org.zero.wumi.data.local.entity.AccountEntity
 import org.zero.wumi.data.local.entity.AccountType
 import org.zero.wumi.data.local.entity.OutboxEntity
+import org.zero.wumi.data.local.entity.TxType
 import org.zero.wumi.data.repo.TransactionRepository
+import org.zero.wumi.sync.engine.MergeEngine
 import org.zero.wumi.time.NowProvider
 import org.zero.wumi.util.uuid7
 
@@ -137,5 +139,34 @@ class RepositoryOutboxTest {
         val result = runCatching { broken.addExpense(2500, "CNY", a.id, null, 1_700_000_000_000, "午饭") }
         assertTrue(result.isFailure)
         assertEquals(0, db.transactionDao().observeRange(0, Long.MAX_VALUE).first().size)
+    }
+
+    @Test
+    fun offset_downward_jump_keeps_same_device_edits_monotonic_in_merge() = runTest {
+        // 终审 I-1/I-3 回归（必须先红）：设备钟比服务器快 10 分钟——同步前写入的行时间戳
+        // 偏高 10 分钟；首次成功同步采样后偏移跳变为 −10 分钟，此后对同一条记录的再次编辑
+        // 不得拿到更小的 updatedAt。旧实现里 updatedAt2 < updatedAt1，他机升序回放判旧版本
+        // 胜、本机也在后续快照到达时被回滚——较新的编辑被静默撤销
+        var sysClock = 1_700_000_000_000L
+        val np = NowProvider(systemClock = { sysClock })
+        val repo = TransactionRepository(db, db.transactionDao(), db.outboxDao(), dev, nowProvider = np)
+        val a = seedAccount()
+        val id = repo.addExpense(100, "CNY", a.id, null, date = 1_700_000_000L, note = "")
+        val v1 = db.transactionDao().getById(id)!!
+        assertEquals(sysClock, v1.updatedAt)
+
+        sysClock += 1_000 // 系统钟略前进（再次编辑发生在 1s 后）
+        // 首次成功同步会话结束采样：服务器时间 = 当前钟 − 10 分钟 → 偏移 −10 分钟
+        np.setOffset(serverTimeMs = sysClock - 600_000, sampledAtMs = sysClock)
+
+        repo.update(
+            id, TxType.EXPENSE, 200, "CNY", 200, a.id, null, null,
+            date = 1_700_000_000L, note = "改",
+        )
+        val v2 = db.transactionDao().getById(id)!!
+
+        assertTrue("较新编辑的 updatedAt 必须更大: ${v2.updatedAt} vs ${v1.updatedAt}", v2.updatedAt > v1.updatedAt)
+        // 新版本作为远端遇到旧本地时胜出（同设备 = 同一编辑流，按时间序裁决）
+        assertEquals(v2, MergeEngine.merge(v1, v2))
     }
 }

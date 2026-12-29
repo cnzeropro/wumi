@@ -74,11 +74,15 @@ class WumiApplication : Application(), Configuration.Provider {
         appScope.launch { nowProvider.restore() }
         // 6h 周期同步（v0.3 Task 11）：已配置（syncUrl 非空）才注册，断开即取消——fx 开关同款异步判定
         appScope.launch { applyPeriodicSync(this@WumiApplication, settingDao) }
-        // 回前台防抖 5s 触发（引擎内再过「outbox 非空且已配置」门禁，未配置用户零打扰）
+        // 回前台防抖 5s 触发（引擎内再过「outbox 非空且已配置」门禁，未配置用户零打扰）；
+        // 退后台把时间源单调下限落盘（终审 I-1）：系统钟在应用未运行期间被回拨，重启后
+        // NowProvider.restore() 读回下限，时间戳也不会穿透退后台前的最后写入
         ProcessLifecycleOwner.get().lifecycle.addObserver(
             LifecycleEventObserver { _, event ->
-                if (event == Lifecycle.Event.ON_START) {
-                    syncEngine.scheduleSyncIfDirty(SyncEngine.FOREGROUND_DEBOUNCE_MS)
+                when (event) {
+                    Lifecycle.Event.ON_START -> syncEngine.scheduleSyncIfDirty(SyncEngine.FOREGROUND_DEBOUNCE_MS)
+                    Lifecycle.Event.ON_STOP -> appScope.launch { nowProvider.persistFloor() }
+                    else -> Unit
                 }
             },
         )
