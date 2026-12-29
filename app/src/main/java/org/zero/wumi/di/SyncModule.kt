@@ -78,7 +78,8 @@ object SyncModule {
      * 同步引擎（单例，**不绑定后端**）：WebDAV 后端由引擎的后端工厂在每次
      * sync/testConnection 时按 settings **现场构造**（T8 审查 Important 2 修复——原先的
      * `@Singleton` backend 在进程启动时冻结 settings 快照，设置页保存新配置后旧凭据
-     * 一直用到重启；工厂化让保存即时生效）。
+     * 一直用到重启；工厂化让保存即时生效）。工厂体在 [webDavBackendFactory]（internal，
+     * 供单测钉住「共享 baseClient 连接池」与「凭据按当次 settings 现读」两条装配不变式）。
      *
      * 未配置时三值为空串——构造不失败（无网络 I/O），首次 sync/testConnection 才报
      * 不可达；UI 侧（T10）以配置完整性门禁入口。
@@ -98,18 +99,26 @@ object SyncModule {
         nowProvider: NowProvider,
     ): SyncEngine = SyncEngine(
         db,
-        backendFactory = {
-            WebDavBackend(
-                baseUrl = settingDao.get(KEY_SYNC_URL).orEmpty(),
-                user = settingDao.get(KEY_SYNC_USER).orEmpty(),
-                pass = settingDao.get(KEY_SYNC_DAV_PASS).orEmpty(),
-                baseClient = baseClient,
-            )
-        },
+        backendFactory = webDavBackendFactory(baseClient, settingDao),
         passStore = passStore,
         deviceId = deviceId,
         scope = scope,
         settings = settingDao,
         nowProvider = nowProvider,
     )
+
+    /**
+     * 后端工厂（终审 I-1 测试缺口，spec §7）：每次 create 按**当次** settings 现读凭据
+     * （保存新配置即生效，不回退），并把 [baseClient] 传入构造——backend 内部经 `newBuilder`
+     * 派生，连接池/线程池随基础客户端全局共享。internal 供单测直接断言两条不变式；
+     * 变异（各自 defaultBaseClient() / 不传 baseClient）会让池共享用例变红。
+     */
+    internal fun webDavBackendFactory(baseClient: OkHttpClient, settingDao: SettingDao): suspend () -> WebDavBackend = {
+        WebDavBackend(
+            baseUrl = settingDao.get(KEY_SYNC_URL).orEmpty(),
+            user = settingDao.get(KEY_SYNC_USER).orEmpty(),
+            pass = settingDao.get(KEY_SYNC_DAV_PASS).orEmpty(),
+            baseClient = baseClient,
+        )
+    }
 }
