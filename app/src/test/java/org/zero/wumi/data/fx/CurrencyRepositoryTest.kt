@@ -69,6 +69,25 @@ class CurrencyRepositoryTest {
     }
 
     @Test
+    fun refreshAll_stores_foreign_to_cny_rates_from_real_response_shape() = runTest {
+        // 端到端：接口的真实响应形态 → 解析 → 入库 → 换算。2026-12-29 真机实测发现拉取之后全部外币
+        // 汇率都变成倒数（美元显示 0.149 而不是 6.69，外币金额折算全错并经同步扩散）——
+        // 解析器把「1 CNY = ? 外币」原样写进了定义为「1 外币 = ? CNY」的字段
+        val sample =
+            """{"result":"success","base_code":"CNY","rates":{"CNY":1,"USD":0.149441,"JPY":24.299097}}"""
+        fakeFetch = { Result.success(ErApiParser.parse(sample, setOf("USD", "JPY"))) }
+
+        assertEquals(2, repo.refreshAll().getOrThrow())
+        val usd = repo.getByCode("USD")!!.rateToBase
+        assertEquals("6.6916", usd)
+        assertEquals("0.0411538", repo.getByCode("JPY")?.rateToBase)
+        // 100 美元 ≈ 669.16 元人民币（方向错了会得到 14.94 元）
+        assertEquals(669_16L, org.zero.wumi.util.FxConverter.toBaseMinor(100_00L, usd))
+        // 入队的 outbox 行（汇率是同步实体）随正确方向传播到其他设备
+        assertEquals(2, db.outboxDao().pending().count { it.entityType == "currency" })
+    }
+
+    @Test
     fun autoSync_default_on_and_toggle() = runTest {
         assertTrue(repo.autoSyncEnabled())
         repo.setAutoSync(false)
