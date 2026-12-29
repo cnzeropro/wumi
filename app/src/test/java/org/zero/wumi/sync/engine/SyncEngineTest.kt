@@ -922,7 +922,7 @@ class SyncEngineTest {
 
         val result = settingsEngine().sync()
 
-        assertEquals(SyncEngine.SyncResult.Failed("仓库格式过旧，请清空云端同步目录后重新配置"), result)
+        assertEquals(SyncEngine.SyncResult.Failed("仓库格式过旧，请清空云端同步目录后重新同步"), result)
         assertEquals("本地数据未被改动", txCount, db.transactionDao().allForBackup().size)
         assertEquals("outbox 未被改动", outboxCount, db.outboxDao().pending().size)
         assertArrayEquals("云端清单字节不变", manifestBefore, backend.get(MANIFEST_PATH)!!.bytes)
@@ -1022,6 +1022,74 @@ class SyncEngineTest {
             // 再同步：进度归零 → A 的分片重新拉取，记录回来（LWW 重新对齐同步线）
             assertEquals(SyncEngine.SyncResult.Success, engineB.sync())
             assertNotNull("进度归零后重拉 A 的分片", dbB.transactionDao().getById(seeded.id))
+        } finally {
+            dbB.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    // ---- ⑧b 恢复备份的完整语义（spec §1.7 终审 B 修订：全表重新入队） ----
+
+    @Test
+    fun restored_backup_rows_never_uploaded_propagate_after_requeue() = runTest {
+        // 备份里从未上云的交易（拍备份时的待传变更）：恢复后必须经重新入队传播——
+        // outbox 已被清库清空、设备已注册不触发「未注册即广播」，不补队列就只留本机
+        val seeded = seedTx(2500)
+        settingsEngine().sync() // A 建仓并注册
+
+        val dbB = newDb()
+        val dir = File(ApplicationProvider.getApplicationContext<Context>().filesDir, "backups-sync-reenqueue").apply { mkdirs() }
+        try {
+            val engineB = SyncEngine(dbB, { backend }, passStore, "dev-b", settings = dbB.settingDao())
+            assertEquals(SyncEngine.SyncResult.Success, engineB.sync()) // B 注册（尚无数据）
+            val bOnly = seedTx(999, "dev-b", now = 2L, database = dbB) // 从未上云
+            val backup = BackupManager(dbB, dir, "dev-b").backupNow()
+
+            // 恢复同一份备份：数据不变，但 outbox 已随 clearAllTables 清空——重新入队是唯一通道
+            BackupManager(dbB, dir, "dev-b").restoreFrom(backup)
+            assertEquals(SyncEngine.SyncResult.Success, engineB.sync())
+
+            assertEquals(SyncEngine.SyncResult.Success, settingsEngine().sync())
+            assertNotNull("B 从未上云的记录经重排队传播到 A", db.transactionDao().getById(bOnly.id))
+        } finally {
+            dbB.close()
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun restored_older_backup_rows_lose_to_newer_cloud_versions_and_tombstones() = runTest {
+        // 备份里某行的版本比云端旧（他机此后改过并已同步）：恢复并同步后两台都是云端的新版本
+        // （旧版本没有覆盖），已删数据没有复活（更新的墓碑仍胜出）
+        val engineA = settingsEngine()
+        val txEdit = seedTx(100, now = 1L)
+        val txDel = seedTx(50, now = 2L)
+        assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
+
+        val dbB = newDb()
+        val dir = File(ApplicationProvider.getApplicationContext<Context>().filesDir, "backups-sync-lww").apply { mkdirs() }
+        try {
+            val engineB = SyncEngine(dbB, { backend }, passStore, "dev-b", settings = dbB.settingDao())
+            assertEquals(SyncEngine.SyncResult.Success, engineB.sync()) // B 与云端对齐（旧版本）
+            val backup = BackupManager(dbB, dir, "dev-b").backupNow()
+
+            // A 在 B 拍备份之后改一条、删一条并同步（云端从此是新版与墓碑）
+            db.transactionDao().insert(txEdit.copy(amountMinor = 200, baseAmountMinor = 200, updatedAt = 3L))
+            db.outboxDao().enqueue(OutboxEntity(entityType = "transaction", recordId = txEdit.id, queuedAt = 3L))
+            db.transactionDao().softDelete(txDel.id, at = 3L, device = "dev-a")
+            db.outboxDao().enqueue(OutboxEntity(entityType = "transaction", recordId = txDel.id, queuedAt = 3L))
+            assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
+
+            // B 恢复旧备份（旧版本重新入队）并同步：云端新版按 LWW 胜出、墓碑不复活
+            BackupManager(dbB, dir, "dev-b").restoreFrom(backup)
+            assertEquals(SyncEngine.SyncResult.Success, engineB.sync())
+            assertEquals("B 拿到云端新版（备份旧版没有覆盖）", 200L, dbB.transactionDao().getById(txEdit.id)!!.amountMinor)
+            assertNotNull("B 的已删数据没有复活", dbB.transactionDao().getById(txDel.id)!!.deletedAt)
+
+            // A 再同步拉到 B 重放的分片（旧版本）：本地新版与墓碑仍胜
+            assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
+            assertEquals("A 仍是新版", 200L, db.transactionDao().getById(txEdit.id)!!.amountMinor)
+            assertNotNull("A 的墓碑不被旧活行复活", db.transactionDao().getById(txDel.id)!!.deletedAt)
         } finally {
             dbB.close()
             dir.deleteRecursively()

@@ -108,7 +108,7 @@ private class SamplingBackend(private val inner: SyncBackend) : SyncBackend by i
  * ① GET manifest；不存在 → 首初始化：建目录，快照与 outbox 分片一律唯一名**裸 PUT**
  *   （名字含设备前缀 + 本机计数 + 随机后缀，物理不可覆盖），随后 create-only 试写清单；
  * ② 读到清单 → 解码 → 版本门禁**双向**（`repoVersion != [REPO_VERSION]` 一律拒绝且不拉取、
- *   不上传、不改云端：更旧提示清空重配，更新提示升级 App——更高版本放行会让本机把它不
+ *   不上传、不改云端：更旧提示清空后重新同步，更新提示升级 App——更高版本放行会让本机把它不
  *   认识的表 / 字段以降级形态固化进快照与清单，spec §1.3）→ passCheck 口令闸；
  * ③ 对账（仅负有义务时，见 [KEY_RECONCILE_PENDING]）：列 ops/ 与 snapshots/ 目录，清单之外
  *   的文件 = 可能被本机盲写抹掉的登记，重新登记回清单；
@@ -154,7 +154,10 @@ private class SamplingBackend(private val inner: SyncBackend) : SyncBackend by i
  *   设置页保存新配置后旧凭据一直用到重启；工厂化让保存即时生效）
  * @param passStore 口令存取（Keystore 加密，见 [PassStore]）
  * @param deviceId 本机设备标识（LWW 决胜、片名前缀与设备注册键）
- * @param clock 时钟注入（快照命名、设备加入时刻；测试可控）
+ * @param clock 时钟注入（快照文件名的毫秒部分、设备加入时刻、`lastSyncAt`、503 冷却计时；
+ *   测试可控）。生产为系统钟且**不做对时**——这些用途都不参与合并裁决、只要求自身一致
+ *   （快照文件名的唯一性由随机后缀保证，不依赖时间准确）；实体同步基因的时间戳走
+ *   [NowProvider]（对时后的钟），两把钟的分工见 spec §3
  * @param scope 防抖调度作用域（@ApplicationScope 进程级单例）；null = 未装配（旧测试直构造），
  *   自动触发为无操作、状态流仅承载手动 sync 的相位
  * @param settings 键值存取（最近同步时间 + 已配置门禁 + 本机进度态四键）；null 同上，
@@ -224,13 +227,24 @@ class SyncEngine(
     /** 会话在途标志（手动/Worker/防抖自动全路径共用）：同一时刻只允许一个会话，防撞 manifest 乐观锁。 */
     private val syncing = AtomicBoolean(false)
 
-    /** 连续 503 计数（会话成功清零）：驱动防抖窗口递增与当日冷却门禁。会话线程写、调度线程读，@Volatile 保可见性。 */
+    /**
+     * 连续 503 计数（未再遇 503 的成功会话清零）：驱动防抖窗口递增与当日冷却门禁。会话线程写、
+     * 调度线程读，@Volatile 保可见性。
+     */
     @Volatile
     private var busyCount = 0
 
     /** 首次进入 503 的时刻（epochMillis）：24h 冷却窗口起点（busyCount 归零后再次限流时重新起算）。 */
     @Volatile
     private var busySince = 0L
+
+    /**
+     * 本会话是否遇过 503（含压实周期，spec §6 末句）：Success 分支据此决定是否清零退避
+     * 计数——压实写回被限流的会话虽仍算成功（主流程数据已交付），但服务器确在限流，
+     * 计数不得被「成功」抹掉，否则压实期的持续 503 永远凑不满三次冷却。会话协程内写、
+     * sync() 同协程读，每会话开始时复位。
+     */
+    private var sessionSawBusy = false
 
     /** settings 未装配时的 consumedShards 内存镜像（退化形态，见类 KDoc）。 */
     private var memConsumedShards: Set<String> = emptySet()
@@ -273,11 +287,12 @@ class SyncEngine(
      * 执行一次完整同步会话（幂等：重复执行收敛到同一终态）。
      *
      * 失败语义：口令未配置/错误 → [SyncResult.Failed]；网络层（IOException）→ [SyncResult.Offline]；
-     * 服务端限流（[ServerBusyException]）→ [SyncResult.Failed]（busyCount 递增驱动退避，成功后清零）；
+     * 服务端限流（[ServerBusyException]）→ [SyncResult.Failed]（busyCount 递增驱动退避；未再遇
+     * 503 的成功会话清零——压实周期内遇过 503 的会话除外，见 [recordServerBusy]）；
      * 其余非预期异常 → [SyncResult.Failed]（固定中文文案，Log.e 记录细节）；
      * 分片损坏（GCM 失败/JSON 畸形）→ 跳过该片继续，不致整体失败（spec §5）；
-     * 版本不符仓库（repoVersion != [REPO_VERSION]，spec §1.3 双向门禁：更旧提示清空重配、
-     * 更新提示升级 App）→ [SyncResult.Failed]（不拉取不上传不改云端）。
+     * 版本不符仓库（repoVersion != [REPO_VERSION]，spec §1.3 双向门禁：更旧提示清空云端
+     * 目录后重新同步、更新提示升级 App）→ [SyncResult.Failed]（不拉取不上传不改云端）。
      *
      * 状态流（Task 11）：进入即置 SYNCING；终态落 OK（同时把最近同步时间写回 settings，
      * 自动触发场景的唯一定期落点，设置页/角标共享）/ OFFLINE / FAILED+reason；取消则回 IDLE。
@@ -290,6 +305,7 @@ class SyncEngine(
     suspend fun sync(): SyncResult {
         if (!syncing.compareAndSet(false, true)) return SyncResult.Failed("已有同步在进行")
         try {
+            sessionSawBusy = false // 上会话（含被取消的）残留不得影响本会话的清零判定
             _syncState.value = _syncState.value.copy(phase = Phase.SYNCING, reason = null)
             val result = try {
                 doSync()
@@ -299,7 +315,9 @@ class SyncEngine(
             }
             when (result) {
                 is SyncResult.Success -> {
-                    busyCount = 0 // 会话成功：503 退避计数与冷却窗口一并复位
+                    // 未再遇 503 的成功会话：退避计数与冷却窗口一并复位；压实期遇过 503 的
+                    // 会话保留计数（服务器确在限流，spec §6 末句——「成功即清零」不涵盖它）
+                    if (!sessionSawBusy) busyCount = 0
                     val now = clock()
                     settings?.put(SettingEntity(KEY_LAST_SYNC_AT, now.toString()))
                     // notice 由会话收尾结算（settleUnreadableNotice）：失败/离线会话保留旧值
@@ -390,9 +408,8 @@ class SyncEngine(
         } catch (e: CancellationException) {
             throw e
         } catch (e: ServerBusyException) {
-            // 503 限流：计数递增（首次记冷却起点），映射为可自动重试的失败——防抖窗口随 busyCount 递增
-            busyCount += 1
-            if (busyCount == 1) busySince = clock()
+            // 503 限流：映射为可自动重试的失败——防抖窗口随 busyCount 递增
+            recordServerBusy()
             SyncResult.Failed("服务端限流，稍后自动重试")
         } catch (e: IOException) {
             SyncResult.Offline
@@ -414,6 +431,17 @@ class SyncEngine(
         throw e
     } catch (_: Exception) {
         false
+    }
+
+    /**
+     * 记一次 503（会话入口与压实周期两处共用，spec §6 末句）：计数递增，首次进入时记
+     * 冷却窗口起点 [busySince]；同时置 [sessionSawBusy]，使「压实期被限流但仍 Success」
+     * 的会话不被 Success 分支清零。
+     */
+    private fun recordServerBusy() {
+        sessionSawBusy = true
+        busyCount += 1
+        if (busyCount == 1) busySince = clock()
     }
 
     // ---- 会话主体（≤3 轮 manifest 乐观锁重试） ----
@@ -497,7 +525,7 @@ class SyncEngine(
             val manifest = decodeManifest(pass, file.bytes)
             if (manifest.repoVersion != REPO_VERSION) {
                 return if (manifest.repoVersion < REPO_VERSION) {
-                    SyncResult.Failed("仓库格式过旧，请清空云端同步目录后重新配置")
+                    SyncResult.Failed("仓库格式过旧，请清空云端同步目录后重新同步")
                 } else {
                     SyncResult.Failed("仓库格式较新，请先将本应用升级到最新版本")
                 }
@@ -906,6 +934,11 @@ class SyncEngine(
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (e: ServerBusyException) {
+            // 压实周期内的 503 同样计入限流统计（spec §6 末句）：会话本身仍算成功（主流程
+            // 的数据已交付、下面照常返回 null），但不计数会让压实期的持续限流绕过退避与
+            // 当日冷却——Success 分支凭 sessionSawBusy 不清零
+            recordServerBusy()
         } catch (_: Exception) {
             // 压实是尽力而为：任何失败不影响本次同步已交付的数据正确性
         }
@@ -995,20 +1028,25 @@ class SyncEngine(
     }
 
     /**
-     * 收尾结算放弃集合与不可读警告（§4，两个 Success 出口在压实之后调用）：
-     * ① 裁剪——只保留「仍在已确认清单或本轮对账孤儿里」的文件，离开清单与目录列表的放弃
-     *   文件移除，日后若被重新登记会重新纳入拉取（数据幂等，重新计 3 次失败再放弃）；
+     * 收尾结算失败计数、放弃集合与不可读警告（§4，两个 Success 出口在压实之后调用）：
+     * ① 裁剪（两表同口径）——只保留「仍在已确认清单或本轮对账孤儿里」的文件：放弃集合里
+     *   离开清单与目录列表的文件移除，日后若被重新登记会重新纳入拉取（数据幂等，重新计
+     *   3 次失败再放弃）；失败计数表同理，文件被压实移出清单后计数永留只会极慢速累积
+     *   陈旧条目（终审 B Minor 8）；
      * ② 置 / 清 [pendingNotice]——「裁剪后的放弃集合中仍有文件在已确认清单里」即置
      *   [NOTICE_UNREADABLE]，否则清空；[sync] 成功时写入状态流，清单里不再有已放弃
      *   文件时警告自动消失（spec §4）。
      */
     private suspend fun settleUnreadableNotice(confirmed: Manifest, orphans: UnlistedFiles) {
+        val anchored = (confirmed.shards + confirmed.latestSnapshots + orphans.shards + orphans.snapshots).toSet()
+        val failures = loadUnreadableFailures()
+        val trimmedFailures = failures.filterKeys { it in anchored }
+        if (trimmedFailures.size != failures.size) persistUnreadableFailures(trimmedFailures)
         val abandoned = loadAbandonedFiles()
         if (abandoned.isEmpty()) {
             pendingNotice = null
             return
         }
-        val anchored = (confirmed.shards + confirmed.latestSnapshots + orphans.shards + orphans.snapshots).toSet()
         val trimmed = abandoned.filterTo(mutableSetOf()) { it in anchored }
         if (trimmed.size != abandoned.size) persistAbandonedFiles(trimmed)
         pendingNotice = if (trimmed.any { it in confirmed.shards || it in confirmed.latestSnapshots }) NOTICE_UNREADABLE else null

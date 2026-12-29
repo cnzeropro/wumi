@@ -216,6 +216,34 @@ class UnreadableFilesTest {
         }
     }
 
+    // ---- 4c 失败计数表随文件离开清单而裁剪（终审 B Minor 8） ----
+
+    @Test
+    fun failure_counts_trimmed_when_file_leaves_manifest() = runTest {
+        // 文件计 2 次失败（在表未放弃）后被压实移出清单：收尾裁剪须把它从计数表移除，
+        // 否则陈旧条目极慢速累积永留 settings
+        seedTx(2_500, database = db)
+        engine().sync()
+        val bad = decodeManifestOf(backend, pass).shards.single()
+        corruptCloudFile(backend, pass, bad)
+
+        val dbB = newPeerDb()
+        try {
+            val engineB = engine(dbB, "dev-b")
+            repeat(2) { assertEquals(SyncEngine.SyncResult.Success, engineB.sync()) }
+            assertEquals(mapOf(bad to 2), readUnreadableFailuresOf(dbB))
+
+            // 他机压实把坏片移出清单（与本轮对账孤儿也不再有它）
+            val compacted = decodeManifestOf(backend, pass).copy(shards = emptyList())
+            backend.put(MANIFEST_PATH, encryptForCloud(SyncJson.encodeToString(compacted), pass), null)
+
+            assertEquals(SyncEngine.SyncResult.Success, engineB.sync())
+            assertEquals("文件离开清单后计数表不再含它", emptyMap<String, Int>(), readUnreadableFailuresOf(dbB))
+        } finally {
+            dbB.close()
+        }
+    }
+
     // ---- 5 失败两次后恢复可读：正常应用、计数清零 ----
 
     @Test

@@ -286,4 +286,40 @@ class SyncTriggerTest {
         assertTrue(db.outboxDao().pending().isEmpty())
         assertNotNull(backend.get(SyncEngine.MANIFEST_PATH))
     }
+
+    // ---- ⑦ 压实周期内的 503 计入限流统计（spec §6 末句，终审 B Minor 9） ----
+
+    @Test
+    fun compaction_503_counts_toward_busy_cooldown() = runTest {
+        val engine = configuredEngine(this)
+        seedPendingTx()
+        assertEquals(SyncEngine.SyncResult.Success, engine.sync())
+        growShardCount(backend, pass, extra = 10) // 清单 11 片超阈值，后续会话 finalize 后进压实周期
+
+        // 压实写回遇 503：会话仍 Success（主流程数据已交付），但须计入限流统计——
+        // 区分手法：会话内第一次 manifest CAS PUT 是主流程登记（放行），第二次起（压实写回）抛 503
+        var manifestCasPuts = 0
+        val busyOnCompact = object : SyncBackend by backend {
+            override suspend fun put(path: String, bytes: ByteArray, ifMatch: String?): PutResult {
+                if (path == SyncEngine.MANIFEST_PATH && ifMatch != null && ifMatch != SyncBackend.IF_NONE_MATCH_CREATE) {
+                    manifestCasPuts++
+                    if (manifestCasPuts >= 2) throw ServerBusyException()
+                }
+                return backend.put(path, bytes, ifMatch)
+            }
+        }
+        val busyEngine = SyncEngine(db, { busyOnCompact }, passStore, "dev-a", clock = { 1_234L }, scope = this, settings = db.settingDao())
+
+        // 首个 busy 会话要有增量（主流程登记第 12 片成功——第 1 次 manifest CAS PUT 放行），
+        // finalize 后才进入压实周期（第 2 次起抛 503）；后续会话清单仍超阈值，每轮重试压实
+        seedPendingTx()
+        repeat(3) {
+            assertEquals("会话本身仍 Success", SyncEngine.SyncResult.Success, busyEngine.sync())
+        }
+        assertTrue("三次会话的压实写回均被 503 拒（每次都进入压实周期）", manifestCasPuts >= 4)
+
+        // 连续三次后进入当日冷却（clock 冻结）：自动排期静默——修复前压实期 503 被 catch-all
+        // 吞掉且 Success 分支清零计数，永远凑不满三次
+        assertNull("压实期 503 计满三次 → 自动排期进入冷却", busyEngine.scheduleSyncIfDirty())
+    }
 }
