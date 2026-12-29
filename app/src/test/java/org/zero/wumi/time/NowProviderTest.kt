@@ -19,9 +19,13 @@ class NowProviderTest {
     /** 内存键值假实现：put/get 即 Map；observe 未被 NowProvider 使用，返回单次当前值流。 */
     private class FakeSettingDao : SettingDao {
         val map = mutableMapOf<String, String>()
+
+        /** put 的键按调用顺序记录——钉住 `setOffset` 两步落盘的先后。 */
+        val putLog = mutableListOf<String>()
+
         override suspend fun get(key: String): String? = map[key]
         override fun observe(key: String): Flow<String?> = flowOf(map[key])
-        override suspend fun put(e: SettingEntity) { map[e.key] = e.value }
+        override suspend fun put(e: SettingEntity) { putLog += e.key; map[e.key] = e.value }
         override suspend fun allForBackup(): List<SettingEntity> = map.map { (k, v) -> SettingEntity(k, v) }
         override suspend fun delete(key: String) { map.remove(key) }
     }
@@ -120,6 +124,21 @@ class NowProviderTest {
         val restarted = NowProvider(dao, systemClock = { sys })
         restarted.restore()
         assertTrue("restore 后 now() 不低于下限 + 1", restarted.now() >= 10_001L)
+    }
+
+    @Test
+    fun setOffset_persists_floor_before_offset() = runTest {
+        // 两步落盘的先后不可换（终审复核的变异：先落偏移再落下限时其余用例全绿）。
+        // 两步之间被杀：「下限已落、偏移还是旧值」→ 重启后下限仍在保护；反过来「新偏移已落、
+        // 下限还是旧值」→ 偏移向下跳变后，重启以来的时间戳会穿透本次采样之前的写入
+        val dao = FakeSettingDao()
+        var sys = 10_000L
+        val np = NowProvider(dao, systemClock = { sys })
+        np.now()
+
+        np.setOffset(serverTimeMs = sys - 600_000, sampledAtMs = sys) // 偏移 −10 分钟
+
+        assertEquals(listOf(KEY_NOW_FLOOR_MS, KEY_CLOCK_OFFSET_MS), dao.putLog)
     }
 
     @Test
