@@ -409,4 +409,55 @@ class SyncViewModelTest {
         vm3.status.first { it.notice != null }
         assertEquals(SyncEngine.NOTICE_UNREADABLE, vm3.status.value.notice)
     }
+
+    @Test
+    fun status_error_and_last_sync_follow_engine_state_for_auto_sync() = runTest(dispatcher) {
+        advanceUntilIdle()
+        // 实测发现（v0.4 冒烟 · 升级路径）：自动同步被版本门禁拦下后，首屏角标是红点，
+        // 设置页状态卡却写着「同步已开启 / 上次同步 · …」——失败原因只在手动同步之后才出现。
+        // 状态卡的失败原因与「上次同步」须随引擎状态流跟随（自动同步等价物：直接驱动引擎会话）
+        val pass = "error-flow-口令".toCharArray()
+        passStore.pass = pass
+        fun manifestJson(repoVersion: Int) = SyncJson.encodeToString(
+            Manifest(
+                repoVersion = repoVersion,
+                devices = mapOf("dev-test" to 1L),
+                passCheck = java.util.Base64.getEncoder()
+                    .encodeToString(CryptoEngine.passCheckValue(pass, "wumi-manifest-passcheck-v1".toByteArray())),
+            ),
+        )
+        suspend fun putManifest(repoVersion: Int) =
+            backend.put(MANIFEST_PATH, CryptoEngine.encrypt(manifestJson(repoVersion).toByteArray(Charsets.UTF_8), pass), null)
+        db.settingDao().put(SettingEntity(KEY_SYNC_URL, "https://dav.example.com/dav/"))
+        val settingsEngine = SyncEngine(db, { backend }, passStore, "dev-test", clock = { 1_234L }, settings = db.settingDao())
+        val vm2 = SyncViewModel(settingDao = db.settingDao(), passStore = passStore, engine = settingsEngine, context = ApplicationProvider.getApplicationContext())
+        vm2.status.first { it.configured } // 等 init 回填完成
+        assertNull("初始无错误", vm2.status.value.error)
+
+        // 失败方向：旧格式清单 → 版本门禁；VM 未经任何手动入口
+        putManifest(1)
+        assertEquals(
+            SyncEngine.SyncResult.Failed("仓库格式过旧，请清空云端同步目录后重新配置"),
+            settingsEngine.sync(),
+        )
+        vm2.status.first { it.error != null }
+        assertEquals("自动同步失败 → 状态卡跟随显示原因", "仓库格式过旧，请清空云端同步目录后重新配置", vm2.status.value.error)
+
+        // 成功方向：换成当前格式 → 错误清除，「上次同步」跟随引擎 lastOkAt
+        putManifest(2)
+        assertEquals(SyncEngine.SyncResult.Success, settingsEngine.sync())
+        vm2.status.first { it.error == null && it.lastSyncAt != null }
+        assertNull(vm2.status.value.error)
+        assertEquals(settingsEngine.syncState.value.lastOkAt, vm2.status.value.lastSyncAt)
+
+        // 离线方向：与手动同步的文案一致
+        backend.fault = Fault.Offline
+        assertEquals(SyncEngine.SyncResult.Offline, settingsEngine.sync())
+        vm2.status.first { it.error != null }
+        assertEquals("网络不可用", vm2.status.value.error)
+        backend.fault = Fault.None
+        assertEquals(SyncEngine.SyncResult.Success, settingsEngine.sync())
+        vm2.status.first { it.error == null }
+        assertNull(vm2.status.value.error)
+    }
 }

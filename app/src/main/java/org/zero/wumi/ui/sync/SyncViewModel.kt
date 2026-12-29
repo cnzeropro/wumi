@@ -45,14 +45,21 @@ data class SyncFormState(
 
 /**
  * 状态卡数据：未配置 / 上次同步时间 / 最近一次同步失败原因（成功即清空）/ 不可读警告
- * （spec §4：云端存在已放弃的不可读文件；由 init 订阅引擎状态流的 notice 变化**实时**
- * 回显——自动同步之后同样新鲜——非失败态下追加显示）。
+ * （spec §4：云端存在已放弃的不可读文件）。失败原因、上次同步时间与警告三项都由 init 订阅
+ * 引擎状态流跟随——自动同步之后同样新鲜；非失败态下追加显示警告。
  */
 data class SyncStatus(
     val configured: Boolean = false,
     val lastSyncAt: Long? = null,
     val error: String? = null,
     val notice: String? = null,
+)
+
+/** 引擎状态流 → 状态卡的投影（[distinctUntilChanged] 的比较单位）。 */
+private data class StatusMirror(
+    val error: String?,
+    val lastOkAt: Long?,
+    val notice: String?,
 )
 
 /**
@@ -95,14 +102,34 @@ class SyncViewModel @Inject constructor(
     private var userActed = false
 
     init {
-        // 不可读警告随引擎状态流**实时**回显（spec §4）：自动同步（防抖 / 6h 周期任务）之后
-        // 设置页的警告同样要跟上——角标走引擎状态流本就实时，这里订阅 notice 变化同步进
-        // 状态卡，作为唯一写者（init 慢读与手动同步不再手工回显，避免双写漂移）
+        // 状态卡随引擎状态流跟随自动同步（防抖 / 6h 周期任务不经 syncNow 的手工回显）：
+        // - notice：不可读警告（spec §4）——角标走引擎状态流本就实时，这里同步进状态卡；
+        // - error：失败原因 / 离线文案。v0.4 冒烟（升级路径）实测：自动同步被版本门禁拦下后，
+        //   首屏角标是红点，设置页却写着「同步已开启 / 上次同步 · …」，原因要点一次手动同步才出现；
+        // - lastSyncAt：引擎 lastOkAt（KEY_LAST_SYNC_AT 只由引擎写，这里只做回显；引擎尚无值时
+        //   保留 init 慢读出的历史值）。
+        // 手动入口（syncNow）在会话返回时仍就地写一次同一事实——不依赖调度立即可见，与订阅不会漂移
         viewModelScope.launch {
             engine.syncState
-                .map { it.notice }
+                .map { state ->
+                    StatusMirror(
+                        error = when (state.phase) {
+                            SyncEngine.Phase.FAILED -> state.reason
+                            SyncEngine.Phase.OFFLINE -> "网络不可用"
+                            else -> null
+                        },
+                        lastOkAt = state.lastOkAt,
+                        notice = state.notice,
+                    )
+                }
                 .distinctUntilChanged()
-                .collect { notice -> _status.value = _status.value.copy(notice = notice) }
+                .collect { m ->
+                    _status.value = _status.value.copy(
+                        lastSyncAt = m.lastOkAt ?: _status.value.lastSyncAt,
+                        error = m.error,
+                        notice = m.notice,
+                    )
+                }
         }
         viewModelScope.launch {
             val f = SyncFormState(
@@ -113,10 +140,11 @@ class SyncViewModel @Inject constructor(
             )
             if (!userActed) {
                 _form.value = f
-                // notice 不在此回显（上面的订阅是唯一写者）；copy 保留订阅可能已写入的值
+                // error / notice 不在此回显（上面的订阅负责跟随引擎状态）；copy 保留订阅可能已写入的值；
+                // lastSyncAt 取引擎尚无值时的历史记录（引擎 init 异步回填的也是同一来源）
                 _status.value = _status.value.copy(
                     configured = f.url.isNotEmpty(),
-                    lastSyncAt = settingDao.get(KEY_LAST_SYNC_AT)?.toLongOrNull(),
+                    lastSyncAt = _status.value.lastSyncAt ?: settingDao.get(KEY_LAST_SYNC_AT)?.toLongOrNull(),
                 )
             }
         }
@@ -194,8 +222,8 @@ class SyncViewModel @Inject constructor(
         try {
             when (val r = engine.sync()) {
                 is SyncEngine.SyncResult.Success -> {
-                    // 引擎在 sync() 成功时已写 settings 并把时刻放进 syncState——此处只回显，不再双写；
-                    // notice 由 init 的订阅跟随（唯一写者），此处只取现值决定 Snackbar 文案
+                    // 引擎在 sync() 成功时已写 settings 并把时刻放进 syncState——此处只回显，不再写库；
+                    // 就地写一次与 init 订阅相同的事实（会话返回即见，不依赖订阅的调度时机）
                     val notice = engine.syncState.value.notice
                     _status.value = _status.value.copy(lastSyncAt = engine.syncState.value.lastOkAt, error = null)
                     _message.send(if (notice != null) "同步完成，但云端存在无法读取的同步数据" else "同步完成")

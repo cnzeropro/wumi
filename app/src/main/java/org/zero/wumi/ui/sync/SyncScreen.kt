@@ -99,12 +99,20 @@ fun SyncScreen(vm: SyncViewModel = hiltViewModel()) {
                 placeholderText = "网盘生成的应用密码（非登录密码）",
             )
             Spacer(Modifier.height(8.dp))
+            // 「已存储」写进 supportingText 而不是只靠占位：M3 的占位文字仅在聚焦且为空时显示，
+            // 未聚焦时字段里显示的是标签——实测（v0.4 冒烟 · 升级路径）升级后冷启动看不出
+            // 口令还在，容易误以为口令丢失而重输。supportingText 常驻，不受焦点影响（故不再设占位，免得重复）
             SecretField(
                 label = "加密口令",
                 value = form.pass,
                 onValueChange = { v -> vm.update { it.copy(pass = v) } },
-                placeholderText = if (form.passStored) "已存储（留空不变）" else null,
-                supportingText = { Text("数据先在本机加密再上传，多台设备须填同一口令") },
+                placeholderText = null,
+                supportingText = {
+                    Text(
+                        (if (form.passStored) "已存储（留空不变）\n" else "") +
+                            "数据先在本机加密再上传，多台设备须填同一口令",
+                    )
+                },
             )
             Spacer(Modifier.height(16.dp))
             Button(onClick = { vm.saveAndTest() }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
