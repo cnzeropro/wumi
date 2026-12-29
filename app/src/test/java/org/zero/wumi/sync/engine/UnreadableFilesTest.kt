@@ -63,7 +63,7 @@ class UnreadableFilesTest {
     // ---- 1 清单内坏分片：逐会话计数 → 第 3 会话放弃 → 不再拉取 ----
 
     @Test
-    fun manifest_bad_shard_counts_per_session_then_abandons() = runTest {
+    fun manifest_bad_shard_counts_per_session_then_abandons() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val seeded = seedTx(2_500, database = db)
         engine().sync() // A 建仓：shard1 + snapA
         val shard1 = decodeManifestOf(backend, pass).shards.single()
@@ -109,7 +109,7 @@ class UnreadableFilesTest {
     // ---- 2 同会话多轮（CAS 冲突重试）只计一次失败 ----
 
     @Test
-    fun same_session_rounds_count_failure_once() = runTest {
+    fun same_session_rounds_count_failure_once() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         seedTx(2_500, database = db)
         engine().sync()
         val shard1 = decodeManifestOf(backend, pass).shards.single()
@@ -134,7 +134,7 @@ class UnreadableFilesTest {
     // ---- 3 清单内文件 GET 404：同样计数与放弃 ----
 
     @Test
-    fun missing_file_404_counts_and_abandons_like_corrupt() = runTest {
+    fun missing_file_404_counts_and_abandons_like_corrupt() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         seedTx(2_500, database = db)
         engine().sync()
         val shard1 = decodeManifestOf(backend, pass).shards.single()
@@ -155,7 +155,7 @@ class UnreadableFilesTest {
     // ---- 4 瞬时 IOException：会话 Offline，不计失败 ----
 
     @Test
-    fun transient_io_exception_fails_session_without_counting() = runTest {
+    fun transient_io_exception_fails_session_without_counting() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         seedTx(2_500, database = db)
         engine().sync()
         val shard1 = decodeManifestOf(backend, pass).shards.single()
@@ -186,7 +186,7 @@ class UnreadableFilesTest {
     }
 
     @Test
-    fun shard_get_io_exception_offline_without_counting_then_applies_cleanly() = runTest {
+    fun shard_get_io_exception_offline_without_counting_then_applies_cleanly() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val seeded = seedTx(2_500, database = db)
         engine().sync()
         val shard1 = decodeManifestOf(backend, pass).shards.single()
@@ -219,7 +219,7 @@ class UnreadableFilesTest {
     // ---- 4c 失败计数表随文件离开清单而裁剪（终审 B Minor 8） ----
 
     @Test
-    fun failure_counts_trimmed_when_file_leaves_manifest() = runTest {
+    fun failure_counts_trimmed_when_file_leaves_manifest() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // 文件计 2 次失败（在表未放弃）后被压实移出清单：收尾裁剪须把它从计数表移除，
         // 否则陈旧条目极慢速累积永留 settings
         seedTx(2_500, database = db)
@@ -247,7 +247,7 @@ class UnreadableFilesTest {
     // ---- 5 失败两次后恢复可读：正常应用、计数清零 ----
 
     @Test
-    fun recovered_file_applies_and_clears_counts() = runTest {
+    fun recovered_file_applies_and_clears_counts() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val seeded = seedTx(2_500, database = db)
         engine().sync()
         val shard1 = decodeManifestOf(backend, pass).shards.single()
@@ -274,7 +274,7 @@ class UnreadableFilesTest {
     // ---- 6 放弃的坏分片不再阻塞压实 ----
 
     @Test
-    fun abandoned_shard_no_longer_blocks_compaction() = runTest {
+    fun abandoned_shard_no_longer_blocks_compaction() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         seedTx(100, database = db)
         val engineA = engine()
         engineA.sync()
@@ -305,7 +305,7 @@ class UnreadableFilesTest {
     // ---- 7 坏快照同理：3 次放弃后不再阻塞压实 ----
 
     @Test
-    fun abandoned_snapshot_no_longer_blocks_compaction() = runTest {
+    fun abandoned_snapshot_no_longer_blocks_compaction() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         seedTx(100, database = db)
         engine().sync()
         growShardCount(backend, pass, extra = 11) // 12 片
@@ -330,7 +330,7 @@ class UnreadableFilesTest {
     // ---- 8 对账孤儿坏文件：3 次后放弃 → 对账义务解除、坏孤儿不进清单 ----
 
     @Test
-    fun bad_orphan_abandoned_releases_reconcile_obligation() = runTest {
+    fun bad_orphan_abandoned_releases_reconcile_obligation() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         backend.createOverwritesExisting = true
         val seeded = seedTx(2_500, database = db)
         engine().sync() // A 建仓：shardA + snapA
@@ -379,7 +379,7 @@ class UnreadableFilesTest {
     // ---- 9 整片判定：可解密但缺必需字段的分片 → 整片不应用、计数；其余分片正常 ----
 
     @Test
-    fun whole_file_verdict_rejects_shard_with_undecodable_entity() = runTest {
+    fun whole_file_verdict_rejects_shard_with_undecodable_entity() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val t1 = seedTx(1_100, now = 1L, database = db)
         engine().sync() // shard1 = 账户 + t1
         val shard1 = decodeManifestOf(backend, pass).shards.single()
@@ -412,7 +412,7 @@ class UnreadableFilesTest {
     // ---- 10 notice 生命周期：置位 / 离线不改写 / 离开清单清空 / resetState ----
 
     @Test
-    fun notice_set_while_abandoned_file_in_manifest_and_clears_when_leaving() = runTest {
+    fun notice_set_while_abandoned_file_in_manifest_and_clears_when_leaving() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // 两片 ≤ KEEP_SHARDS：放弃后不会触发本机压实，坏片留在清单里——notice 持续可见的前提
         seedTx(100, database = db)
         engine().sync()

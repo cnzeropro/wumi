@@ -239,13 +239,13 @@ class SyncEngineTest {
     // ---- ① 首同步：首初始化 + 本地数据上推 + 进度记账 ----
 
     @Test
-    fun testConnection_succeeds_on_empty_backend() = runTest {
+    fun testConnection_succeeds_on_empty_backend() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // M-A：全新账号（云端无任何目录）list 返回空而非抛 → 首次「保存并测试连接」可达
         assertTrue(engine().testConnection())
     }
 
     @Test
-    fun first_sync_registers_unique_shards_and_records_progress() = runTest {
+    fun first_sync_registers_unique_shards_and_records_progress() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val seeded = seedTx(2500)
 
         assertEquals(SyncEngine.SyncResult.Success, settingsEngine().sync())
@@ -279,7 +279,7 @@ class SyncEngineTest {
     // ---- ② 第二台设备：拉取并应用远端 ops + 已见集合记账 ----
 
     @Test
-    fun second_device_pull_applies_remote_ops_and_records_seen_state() = runTest {
+    fun second_device_pull_applies_remote_ops_and_records_seen_state() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val seeded = seedTx(2500)
         settingsEngine().sync()
         val manifestBefore = decodeManifest()
@@ -305,7 +305,7 @@ class SyncEngineTest {
     // ---- ③ 并发首初始化 ----
 
     @Test
-    fun concurrent_first_init_spec_server_appends_via_normal_path_without_listing() = runTest {
+    fun concurrent_first_init_spec_server_appends_via_normal_path_without_listing() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val seeded = seedTx(2500)
         settingsEngine().sync()
 
@@ -355,7 +355,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun concurrent_first_init_overwrite_server_later_writer_lands_first() = runTest {
+    fun concurrent_first_init_overwrite_server_later_writer_lands_first() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // 3b：覆盖型服务器（坚果云行为）。A 首初始化盲写清单后、回读前，B 的整个会话插入并
         // 覆盖 A 的清单 → A 回读到 B 的清单 → 追加登记自己（回读只能发现更早的覆盖，
         // 这里 B 比 A 晚落地，A 读到的恰是 B 的清单）
@@ -401,7 +401,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun concurrent_first_init_overwrite_server_reconciles_after_earlier_writer_finished() = runTest {
+    fun concurrent_first_init_overwrite_server_reconciles_after_earlier_writer_finished() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // 3c（原规格漏洞的 interleaving，最重要）：A、B 的首 GET 都为空 → A 整个会话跑完
         //（已回读确认、outbox 已删、义务已清）→ B 才上传并盲写覆盖 → B 收尾目录对账，
         // 把被自己抹掉的 A 的登记重新登记回去
@@ -442,7 +442,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun reconcile_obligation_survives_conflict_exhaustion_and_completes_next_session() = runTest {
+    fun reconcile_obligation_survives_conflict_exhaustion_and_completes_next_session() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // 3d：3c 场景中 B 收尾的 If-Match 写回连续冲突到会话 Failed → 义务保持、outbox 完整；
         // 下一次会话（不再注入冲突）完成对账登记并清标志
         backend.createOverwritesExisting = true
@@ -499,7 +499,7 @@ class SyncEngineTest {
         SyncJson.decodeFromString<Manifest>(String(CryptoEngine.decrypt(dav.get(MANIFEST_PATH)!!.bytes, pass), Charsets.UTF_8))
 
     @Test
-    fun wiped_repo_rebuilt_by_reregistering_broadcast() = runTest {
+    fun wiped_repo_rebuilt_by_reregistering_broadcast() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // FIX-2 (a) 清空重建：云端目录被清空重建后，后接入设备读到清单走常规路径、outbox 已空
         // 无物可推——「未注册即广播」把它的独有数据经全量快照重新推回同步线
         var cloud = InMemoryWebDav()
@@ -544,7 +544,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun unregistered_device_rebroadcasts_when_reconciler_is_gone() = runTest {
+    fun unregistered_device_rebroadcasts_when_reconciler_is_gone() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // FIX-2 (b) 义务无人履行时的自愈：对账义务只挂在盲写者 B 一台，B 收尾冲突耗尽后不再
         // 同步（退网/卸载）——被抹掉登记的 A 自行同步一次即广播快照、重新登记，恢复全量可见
         backend.createOverwritesExisting = true
@@ -580,7 +580,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun registered_device_incremental_session_uploads_no_snapshot() = runTest {
+    fun registered_device_incremental_session_uploads_no_snapshot() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // FIX-2 (c)：已注册设备的常规增量会话不产生任何快照上传（每设备每仓库至多一次广播）
         val engineA = settingsEngine()
         seedTx(100)
@@ -603,7 +603,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun broadcast_retried_after_failed_session_leaves_harmless_orphan() = runTest {
+    fun broadcast_retried_after_failed_session_leaves_harmless_orphan() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // FIX-2 (d)：广播后会话失败（CAS 耗尽）→ 下次会话再次广播并登记成功；多出的孤儿快照
         // 不在清单即不会被拉取，无害
         val seeded = seedTx(2500)
@@ -636,7 +636,7 @@ class SyncEngineTest {
     // ---- ④ 比对交换失败不丢数据 ----
 
     @Test
-    fun cas_conflict_replays_next_round_without_duplicating_shards() = runTest {
+    fun cas_conflict_replays_next_round_without_duplicating_shards() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val seeded = seedTx(2500)
         settingsEngine().sync()
         val shardsBefore = backend.list(OPS_DIR).size
@@ -660,7 +660,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun cas_conflict_exhaustion_preserves_outbox() = runTest {
+    fun cas_conflict_exhaustion_preserves_outbox() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val seeded = seedTx(2500)
         settingsEngine().sync()
 
@@ -699,7 +699,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun compaction_swaps_manifest_to_single_snapshot() = runTest {
+    fun compaction_swaps_manifest_to_single_snapshot() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         var now = 1_000L
         val engineA = SyncEngine(db, { backend }, passStore, "dev-a", clock = { now }, settings = db.settingDao())
         seedTx(100, now = now)
@@ -728,7 +728,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun compaction_works_when_server_returns_no_etag_on_put() = runTest {
+    fun compaction_works_when_server_returns_no_etag_on_put() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // 5c：坚果云实测 PUT 不回 ETag（占位符 local-<ts>）——压实不得沿用主流程写回的 etag，
         // 必须自己 GET 取真实 etag，否则每轮 412、压实从未生效（v0.3 真机实证）
         var now = 1_000L
@@ -756,7 +756,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun compaction_skipped_when_a_listed_shard_is_corrupt() = runTest {
+    fun compaction_skipped_when_a_listed_shard_is_corrupt() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // 5b：清单超阈值但其中 1 片字节损坏（本机拿不到）→ 不压实——清空清单会让那片的
         // 数据从同步线上消失；会话仍 Success（损坏片跳过）
         val engineA = SyncEngine(db, { backend }, passStore, "dev-a", clock = { 1_000L }, settings = db.settingDao())
@@ -802,7 +802,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun compaction_skipped_when_a_listed_snapshot_is_corrupt() = runTest {
+    fun compaction_skipped_when_a_listed_snapshot_is_corrupt() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // FIX-1 变体 A：清单快照密文尾字节翻转（解密失败）→ 分片全部消费也不得压实——
         // 压实会把快照移出清单，快照独有的基底数据对新设备永久不可见
         prepareUnappliedSnapshotRepo(corruptSnapshot = true)
@@ -822,7 +822,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun compaction_skipped_when_a_listed_snapshot_is_missing() = runTest {
+    fun compaction_skipped_when_a_listed_snapshot_is_missing() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // FIX-1 变体 B：清单快照文件缺失（GET 返回 null）→ 同变体 A，不得压实
         prepareUnappliedSnapshotRepo(corruptSnapshot = false)
         val snap = decodeManifest().latestSnapshots.single()
@@ -849,7 +849,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun compaction_proceeds_when_listed_snapshot_is_intact() = runTest {
+    fun compaction_proceeds_when_listed_snapshot_is_intact() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // 对照：快照完好时同一布置会压实（证明变体 A/B 的「不压实」确由快照前置拦截）
         prepareUnappliedSnapshotRepo(corruptSnapshot = false)
 
@@ -867,7 +867,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun compaction_rechecks_repo_version_after_manifest_reread() = runTest {
+    fun compaction_rechecks_repo_version_after_manifest_reread() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // Task 9 B7：会话入口门禁与压实重读之间有一个极窄窗口——他机恰在此间以更高版本格式
         // 改写仓库。压实重读后必须再过一次 repoVersion != REPO_VERSION 门禁，否则旧版本会把
         // 自己读不懂的 v3 清单解码成 v2 形态、压实写回（降级覆盖）
@@ -909,7 +909,7 @@ class SyncEngineTest {
     // ---- ⑥ 格式门禁 ----
 
     @Test
-    fun legacy_repo_version_is_rejected_without_touching_anything() = runTest {
+    fun legacy_repo_version_is_rejected_without_touching_anything() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val legacyJson = """
             {"repoVersion":1,"devices":{"old-dev":5},"opsCursor":5,
              "latestSnapshot":"snapshots/snap-1.json.enc","passCheck":"whatever"}
@@ -929,7 +929,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun newer_repo_version_is_rejected_without_touching_anything() = runTest {
+    fun newer_repo_version_is_rejected_without_touching_anything() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // 门禁双向（spec §1.3）：更高版本仓库同样拒绝——旧版本 App 继续读写会把它不认识的
         // 表 / 字段以降级形态（丢弃）固化进快照与清单，压实后那部分数据对所有新设备永久
         // 不可见。本地预置待推 outbox 行，更能说明「不上传」
@@ -975,7 +975,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun push_seq_rollback_does_not_collide_with_existing_names() = runTest {
+    fun push_seq_rollback_does_not_collide_with_existing_names() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val engineA = settingsEngine()
         seedTx(100)
         assertEquals(SyncEngine.SyncResult.Success, engineA.sync())
@@ -996,7 +996,7 @@ class SyncEngineTest {
     // ---- ⑧ 恢复备份后进度归零、重拉已消费分片 ----
 
     @Test
-    fun restoring_backup_wipes_progress_and_repulls_consumed_shards() = runTest {
+    fun restoring_backup_wipes_progress_and_repulls_consumed_shards() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val seeded = seedTx(2500)
         settingsEngine().sync()
 
@@ -1031,7 +1031,7 @@ class SyncEngineTest {
     // ---- ⑧b 恢复备份的完整语义（spec §1.7 终审 B 修订：全表重新入队） ----
 
     @Test
-    fun restored_backup_rows_never_uploaded_propagate_after_requeue() = runTest {
+    fun restored_backup_rows_never_uploaded_propagate_after_requeue() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // 备份里从未上云的交易（拍备份时的待传变更）：恢复后必须经重新入队传播——
         // outbox 已被清库清空、设备已注册不触发「未注册即广播」，不补队列就只留本机
         val seeded = seedTx(2500)
@@ -1058,7 +1058,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun restored_older_backup_rows_lose_to_newer_cloud_versions_and_tombstones() = runTest {
+    fun restored_older_backup_rows_lose_to_newer_cloud_versions_and_tombstones() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // 备份里某行的版本比云端旧（他机此后改过并已同步）：恢复并同步后两台都是云端的新版本
         // （旧版本没有覆盖），已删数据没有复活（更新的墓碑仍胜出）
         val engineA = settingsEngine()
@@ -1099,7 +1099,7 @@ class SyncEngineTest {
     // ---- ⑨ 会话线程与异常映射（既有防线） ----
 
     @Test
-    fun sync_samples_server_time_into_now_provider() = runTest {
+    fun sync_samples_server_time_into_now_provider() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // 采样点紧贴响应（spec §3）：每个后端调用正常返回、服务器时间值与上次不同时记
         // (serverMs, 本机收到时刻)，会话结束取最后样本落盘——最后一个响应之后的收尾工作
         // （解密清单的 PBKDF2、finalize 事务）不得计入偏移，否则偏移系统性偏小
@@ -1128,7 +1128,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun sampling_uses_last_response_sample_when_server_time_changes() = runTest {
+    fun sampling_uses_last_response_sample_when_server_time_changes() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // 阶跃钟（冻结，非连续）：轮 2 重读清单的响应起服务器时间跳至 S2——落盘须用**最后一个**
         // 样本 (S2, 收到时刻)，而非首个样本（S1 配对，差 60s）或会话结束时刻（差收尾 PBKDF2
         // 与 finalize 延时）。S2 在阶跃时刻现场生成：其样本配对 (S2, ≈生成时刻) ≈ +180s 精确成立
@@ -1169,7 +1169,7 @@ class SyncEngineTest {
     }
 
     @Test
-    fun sampling_ignores_responses_that_do_not_refresh_server_time() = runTest {
+    fun sampling_ignores_responses_that_do_not_refresh_server_time() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // 值变化守卫：最后带 Date 的正常响应之后，某个 GET 以 ≥3s 真实延时返回 null（模拟不
         // 刷新 Date 头的 404——lastServerTimeMs 保持旧值）——守卫下不产生新样本，旧服务器
         // 时间不得配上 404 之后的新时刻；无守卫时偏移偏小 ≥3s。借压实周期的清单重读制造该 GET
@@ -1213,7 +1213,7 @@ class SyncEngineTest {
      * 210k 迭代的 PBKDF2——在主线程跑会让界面冻结甚至 ANR（2026-12-18 真机盲区排查发现）。
      * 后端调用与会话体的加解密处于同一协程上下文，故以后端调用的线程代表整个会话体。
      */
-    @Test fun sync_runs_off_the_caller_thread() = runTest {
+    @Test fun sync_runs_off_the_caller_thread() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val recording = ThreadRecordingBackend(InMemoryWebDav())
         val caller = Thread.currentThread().name
 
@@ -1230,7 +1230,7 @@ class SyncEngineTest {
      * 固定中文文案兜底，细节只进日志。
      */
     @Test
-    fun unexpected_exception_maps_to_fixed_message() = runTest {
+    fun unexpected_exception_maps_to_fixed_message() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val result = SyncEngine(db, { throw IllegalArgumentException("malformed url") }, passStore, "dev-a").sync()
 
         assertTrue(result.toString(), result is SyncEngine.SyncResult.Failed)

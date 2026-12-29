@@ -118,20 +118,20 @@ class SyncConcurrencyScenariosTest {
     }
 
     @Test
-    fun s1a_three_way_blind_write_order_a_b_c_converges() = runTest {
+    fun s1a_three_way_blind_write_order_a_b_c_converges() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // 完成顺序 = 列表顺序（最先完成者最内层被注入，最后完成者的盲写最终覆盖清单）
         s1ThreeWayBlindWriteConverges(listOf("dev-a", "dev-b", "dev-c"))
     }
 
     @Test
-    fun s1b_three_way_blind_write_order_b_a_c_converges() = runTest {
+    fun s1b_three_way_blind_write_order_b_a_c_converges() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         s1ThreeWayBlindWriteConverges(listOf("dev-b", "dev-a", "dev-c"))
     }
 
     // ---- S2 并发增量 + CAS 冲突重放 ----
 
     @Test
-    fun s2_concurrent_increments_with_cas_conflict_replay_converge() = runTest {
+    fun s2_concurrent_increments_with_cas_conflict_replay_converge() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val t0 = 1_000_000L
         val seeded = seedTx(2_500, now = t0, database = db)
         engineOf(db, "dev-a").sync()
@@ -196,7 +196,7 @@ class SyncConcurrencyScenariosTest {
     // ---- S3 压实与登记竞争 ----
 
     @Test
-    fun s3_compaction_registration_race_conflicts_then_heals_next_session() = runTest {
+    fun s3_compaction_registration_race_conflicts_then_heals_next_session() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val t1 = seedTx(100, now = 1L, database = db)
         engineOf(db, "dev-a").sync()
         val shardA1 = decodeManifestOf(backend, pass).shards.single()
@@ -272,7 +272,7 @@ class SyncConcurrencyScenariosTest {
     // ---- S4 离线设备跨压实 ----
 
     @Test
-    fun s4_offline_device_crosses_compaction() = runTest {
+    fun s4_offline_device_crosses_compaction() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val tA1 = seedTx(100, now = 1L, database = db)
         val engineA = engineOf(db, "dev-a")
         engineA.sync()
@@ -324,7 +324,7 @@ class SyncConcurrencyScenariosTest {
     // ---- S5 对账义务跨越压实 ----
 
     @Test
-    fun s5_reconcile_obligation_crosses_compaction_and_self_heals() = runTest {
+    fun s5_reconcile_obligation_crosses_compaction_and_self_heals() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val tA1 = seedTx(100, now = 1L, database = db)
         val engineA = engineOf(db, "dev-a")
         engineA.sync()
@@ -401,7 +401,7 @@ class SyncConcurrencyScenariosTest {
     // ---- S6 陈旧设备广播不回退他机（LWW + 墓碑） ----
 
     @Test
-    fun s6_stale_device_broadcast_does_not_regress_others() = runTest {
+    fun s6_stale_device_broadcast_does_not_regress_others() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val t0 = 1_000_000L
         val dir = File(ApplicationProvider.getApplicationContext<Context>().filesDir, "s6-backups").apply { mkdirs() }
         val cloud1 = InMemoryWebDav()
@@ -455,7 +455,7 @@ class SyncConcurrencyScenariosTest {
     // ---- S7 多台同时未注册 ----
 
     @Test
-    fun s7_multiple_unregistered_devices_each_broadcast_once() = runTest {
+    fun s7_multiple_unregistered_devices_each_broadcast_once() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val tA = seedTx(100, "dev-a", now = 1L, database = db)
         engineOf(db, "dev-a").sync()
         val dbB = newSyncTestDb()
@@ -532,7 +532,7 @@ class SyncConcurrencyScenariosTest {
 
     /** 清单 CAS 成功后、收尾前会话中止（进程被杀等价物）：下次会话收敛、outbox 清空。 */
     @Test
-    fun s8_1_crash_after_manifest_cas_converges_next_session() = runTest {
+    fun s8_1_crash_after_manifest_cas_converges_next_session() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         seedTx(100, now = 1L, database = db)
         engineOf(db, "dev-a").sync()
         seedTx(200, now = 2L, database = db)
@@ -559,7 +559,7 @@ class SyncConcurrencyScenariosTest {
 
     /** 盲写之后会话中止：义务已先落盘不丢，下次会话对账完成、被抹登记恢复。 */
     @Test
-    fun s8_2_crash_after_blind_write_reconciles_next_session() = runTest {
+    fun s8_2_crash_after_blind_write_reconciles_next_session() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         backend.createOverwritesExisting = true
         val tA = seedTx(100, "dev-a", now = 1L, database = db)
         engineOf(db, "dev-a").sync()
@@ -601,7 +601,7 @@ class SyncConcurrencyScenariosTest {
 
     /** 分片上传后会话失败：outbox 完整、下次会话新唯一名重传、孤儿不被任何人拉取。 */
     @Test
-    fun s8_3_crash_after_shard_upload_leaves_harmless_orphan() = runTest {
+    fun s8_3_crash_after_shard_upload_leaves_harmless_orphan() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         seedTx(100, now = 1L, database = db)
         engineOf(db, "dev-a").sync()
         val t2 = seedTx(200, now = 2L, database = db)
@@ -650,7 +650,7 @@ class SyncConcurrencyScenariosTest {
     // ---- S9 会话期间继续记账 ----
 
     @Test
-    fun s9_writes_during_session_survive_and_push_next_session() = runTest {
+    fun s9_writes_during_session_survive_and_push_next_session() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val t1 = seedTx(100, now = 1L, database = db)
         engineOf(db, "dev-a").sync()
         seedTx(200, now = 2L, database = db)
@@ -687,7 +687,7 @@ class SyncConcurrencyScenariosTest {
     // ---- S10 不可读与并发的交叉 ----
 
     @Test
-    fun s10_unreadable_abandonment_crosses_foreign_compaction() = runTest {
+    fun s10_unreadable_abandonment_crosses_foreign_compaction() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         seedTx(100, now = 1L, database = db)
         val engineA = engineOf(db, "dev-a")
         engineA.sync()
@@ -740,7 +740,7 @@ class SyncConcurrencyScenariosTest {
     // ---- S11 暂时 404 → 放弃 → 他机压实后回填（对抗性推演的测试盲区） ----
 
     @Test
-    fun s11_transient_404_abandons_then_foreign_compaction_refills() = runTest {
+    fun s11_transient_404_abandons_then_foreign_compaction_refills() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // 基底：A 建仓并真实压实一次，再推一片只存在于分片的新数据 t2（快照 K 早于 t2）——
         // B 对该分片连续 3 会话 GET 404（服务器暂时异常，对他机 A 正常）而放弃后，t2 的唯一
         // 回填通道是「他机消费该分片并压实，B 从新快照拿全量」

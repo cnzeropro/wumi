@@ -19,6 +19,19 @@ import org.zero.wumi.sync.crypto.PassStore
 import org.zero.wumi.sync.engine.SyncEngine.Companion.MANIFEST_PATH
 import org.zero.wumi.sync.engine.SyncEngine.Companion.ROOT
 import org.zero.wumi.util.uuid7
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+
+/**
+ * 引擎测试的 `runTest` 超时。
+ *
+ * 这些用例不做虚拟时间调度，而是真跑会话——每个会话若干次 210k 迭代 PBKDF2 的加解密，
+ * 单条用例的正常耗时就有十几到几十秒真实时间。`runTest` 的默认上限是 60s，机器有负载时
+ * 会被成片撞线（2026-12-29 最终回归在内存紧张时跑出 2 条超时、十余条落在 43–56s），而
+ * 「超时」的表现与真实挂起无法区分，只能靠单独重跑才能分辨。显式放宽到 180s：真实挂起
+ * 仍会在上限处失败，慢机器不再误报。同包的引擎测试类统一使用它。
+ */
+val SYNC_TEST_TIMEOUT: Duration = 180.seconds
 
 /**
  * 引擎测试共享脚手架（Task 7）：新测试文件（UnreadableFilesTest /

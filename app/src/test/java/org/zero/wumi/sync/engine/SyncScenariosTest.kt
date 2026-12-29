@@ -129,7 +129,7 @@ class SyncScenariosTest {
     // ---- s1 并发写双活：双端离线各记一笔，恢复后互见 ----
 
     @Test
-    fun s1_concurrent_writes_both_survive() = runTest {
+    fun s1_concurrent_writes_both_survive() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         backend.fault = Fault.Offline
         val dbB = newDb()
         try {
@@ -154,7 +154,7 @@ class SyncScenariosTest {
     // ---- s2 断网重连无丢失：B 离线记 2 笔，重连后全量到齐 ----
 
     @Test
-    fun s2_offline_reconnect_no_loss() = runTest {
+    fun s2_offline_reconnect_no_loss() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val txa = seedTx(2_500)
         assertEquals(SyncEngine.SyncResult.Success, engine().sync())
 
@@ -180,7 +180,7 @@ class SyncScenariosTest {
     // ---- s3 冲突 LWW：同实体各改一版，新者胜且两台一致；B 推送轮注入 If-Match 412 重放 ----
 
     @Test
-    fun s3_conflict_lww_resolves_and_412_replays() = runTest {
+    fun s3_conflict_lww_resolves_and_412_replays() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val t0 = 1_000_000L
         val seeded = seedTx(2_500, "dev-a", now = t0)
         assertEquals(SyncEngine.SyncResult.Success, engine().sync())
@@ -235,7 +235,7 @@ class SyncScenariosTest {
     // ---- s4 损坏分片：云端单片字节翻转，B 同步不崩溃，其余分片数据到齐，损坏片不记账待重试 ----
 
     @Test
-    fun s4_corrupt_slice_skipped_not_crash() = runTest {
+    fun s4_corrupt_slice_skipped_not_crash() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val tx1 = seedTx(1_100, "dev-a", now = 1_000L)
         assertEquals(SyncEngine.SyncResult.Success, engine().sync()) // shard1 = 账户 + tx1
         val tx2 = seedTx(2_200, "dev-a", now = 2_000L)
@@ -284,7 +284,7 @@ class SyncScenariosTest {
     // ---- s5 墓碑传播与 30 天治理推演 ----
 
     @Test
-    fun s5_tombstone_propagates_and_expired_tombstone_yields_to_newer_edit() = runTest {
+    fun s5_tombstone_propagates_and_expired_tombstone_yields_to_newer_edit() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val tC = 1_000_000L
         val seeded = seedTx(2_500, "dev-a", now = tC)
         assertEquals(SyncEngine.SyncResult.Success, engine().sync())
@@ -325,7 +325,7 @@ class SyncScenariosTest {
     // ---- 种子经快照收敛（v0.4 确定性种子 id；T8 审查 Important 1 的「双套分类」旧实证已随裁决翻转）----
 
     @Test
-    fun seed_snapshot_merge_converges_with_deterministic_ids() = runTest {
+    fun seed_snapshot_merge_converges_with_deterministic_ids() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         // 默认种子不经 outbox，但 A 首初始化的「全表快照」含 A 的 14 条种子分类；B 首次同步
         //（未注册设备）先应用快照。确定性种子 id（v0.4 spec §2）使 A、B 种子同 id 同内容，
         // LWW 合并幂等——uuid7 时代「14 自带 + 14 经快照扩散 = 28 条两套分类」已根除。

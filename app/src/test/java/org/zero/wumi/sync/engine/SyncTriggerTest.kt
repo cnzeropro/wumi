@@ -112,7 +112,7 @@ class SyncTriggerTest {
     // ---- ① 状态流转：SYNCING → OK（写 settings 最近同步时间 + outbox 消费） ----
 
     @Test
-    fun sync_transitions_state_and_persists_last_ok() = runTest {
+    fun sync_transitions_state_and_persists_last_ok() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val engine = configuredEngine(this)
         seedPendingTx()
 
@@ -134,7 +134,7 @@ class SyncTriggerTest {
     // ---- ② 防抖门禁：outbox 空不触发；有脏数据才发起会话 ----
 
     @Test
-    fun schedule_sync_triggers_only_when_outbox_dirty() = runTest {
+    fun schedule_sync_triggers_only_when_outbox_dirty() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val engine = configuredEngine(this)
 
         // 空窗口：已配置但 outbox 无待推 → 门禁拦截，状态不动、云端无痕
@@ -158,7 +158,7 @@ class SyncTriggerTest {
     // ---- ③ 触发链回归（T11 审查盲区）：repo 写入 → 尾部调度 → 防抖到点自动会话 ----
 
     @Test
-    fun repo_write_triggers_sync_scheduling() = runTest {
+    fun repo_write_triggers_sync_scheduling() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val engine = configuredEngine(this)
         val repo = TransactionRepository(db, db.transactionDao(), db.outboxDao(), "dev-a", engine)
         val a = AccountEntity(uuid7(1L), "现金", "💵", "CNY", 0, AccountType.CASH, createdAt = 1, updatedAt = 1, deviceId = "dev-a")
@@ -176,7 +176,7 @@ class SyncTriggerTest {
     // ---- ③b 义务未了时 outbox 为空也排期（v0.4 spec §1.5 规则 3：对账义务的触发点） ----
 
     @Test
-    fun schedule_sync_triggers_with_empty_outbox_when_reconcile_pending() = runTest {
+    fun schedule_sync_triggers_with_empty_outbox_when_reconcile_pending() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val engine = configuredEngine(this)
         // 义务为 true、outbox 为空：防抖到点后仍须发起会话——义务的修复不能只等 6h 周期任务、
         // 手动同步或下一次写入（无义务且 outbox 为空不触发的反向用例见 ② 第一段）
@@ -193,7 +193,7 @@ class SyncTriggerTest {
     // ---- ④ 会话全路径互斥（T11 审查 Important）：已有会话在途 → 第二会话被拒且不污染状态流 ----
 
     @Test
-    fun sync_rejects_concurrent_session_and_keeps_state_clean() = runTest {
+    fun sync_rejects_concurrent_session_and_keeps_state_clean() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val gate = CompletableDeferred<Unit>()
         db.settingDao().put(SettingEntity(KEY_SYNC_URL, "https://dav.example.com/dav/"))
         val engine = SyncEngine(db, { GatedBackend(backend, gate) }, passStore, "dev-a", clock = { 1_234L }, scope = this, settings = db.settingDao())
@@ -215,7 +215,7 @@ class SyncTriggerTest {
     // ---- ⑤ 引擎侧 503（ServerBusyException 直抛）：可重试失败 → 当日冷却 → 成功复位 ----
 
     @Test
-    fun server_busy_maps_to_retryable_failure_then_daily_cooldown_then_reset_by_success() = runTest {
+    fun server_busy_maps_to_retryable_failure_then_daily_cooldown_then_reset_by_success() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val calls = java.util.concurrent.atomic.AtomicInteger()
         var busyMode = true
         val busy = object : SyncBackend {
@@ -252,7 +252,7 @@ class SyncTriggerTest {
     // ---- ⑥ 周期任务走冷却门禁（Task 9 B2）：6h Worker 不得绕过 503 当日冷却 ----
 
     @Test
-    fun periodic_entry_skips_session_with_zero_backend_calls_while_cooldown_active() = runTest {
+    fun periodic_entry_skips_session_with_zero_backend_calls_while_cooldown_active() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val calls = java.util.concurrent.atomic.AtomicInteger()
         val busy = object : SyncBackend {
             override suspend fun get(path: String): FileWithEtag? = throw ServerBusyException().also { calls.incrementAndGet() }
@@ -276,7 +276,7 @@ class SyncTriggerTest {
     }
 
     @Test
-    fun periodic_entry_runs_normal_session_when_not_in_cooldown() = runTest {
+    fun periodic_entry_runs_normal_session_when_not_in_cooldown() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val engine = configuredEngine(this)
         seedPendingTx()
 
@@ -290,7 +290,7 @@ class SyncTriggerTest {
     // ---- ⑦ 压实周期内的 503 计入限流统计（spec §6 末句，终审 B Minor 9） ----
 
     @Test
-    fun compaction_503_counts_toward_busy_cooldown() = runTest {
+    fun compaction_503_counts_toward_busy_cooldown() = runTest(timeout = SYNC_TEST_TIMEOUT) {
         val engine = configuredEngine(this)
         seedPendingTx()
         assertEquals(SyncEngine.SyncResult.Success, engine.sync())
