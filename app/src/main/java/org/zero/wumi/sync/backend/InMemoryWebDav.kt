@@ -17,8 +17,9 @@ import kotlinx.coroutines.yield
  * 线程安全：内容表与版本表均为并发容器；「查 ETag → 写入」在内存模拟中按顺序
  * 语义执行（单测串行驱动），不追求跨协程的线性一致——真实并发由真 WebDAV 兜底。
  *
- * @param fault 注入故障：Offline/ServerError503 使所有方法抛 [IOException]；
- *   CorruptWrite 使 put 静默写入被翻转 1 bit 的内容（仍返回 Ok），供上层校验和兜底路径演练
+ * @param fault 注入故障：Offline 使所有方法抛 [IOException]；ServerError503 使所有方法抛
+ *   [ServerBusyException]（与生产 503 映射同型）；CorruptWrite 使 put 静默写入被翻转 1 bit
+ *   的内容（仍返回 Ok），供上层校验和兜底路径演练
  */
 class InMemoryWebDav(var fault: Fault = Fault.None) : SyncBackend {
     /** 完整路径（文件不含尾 `/`，目录标记含尾 `/`）→ 内容。 */
@@ -113,11 +114,11 @@ class InMemoryWebDav(var fault: Fault = Fault.None) : SyncBackend {
         bytes[index] = (bytes[index].toInt() xor (1 shl random.nextInt(BITS_PER_BYTE))).toByte()
     }
 
-    /** 故障注入：不可用类故障对所有方法生效，抛 IOException（网络层失败的真实形态）。 */
+    /** 故障注入：不可用类故障对所有方法生效——Offline 抛 IOException（网络层失败形态），ServerError503 抛 [ServerBusyException]（与生产 WebDavBackend 的 503 映射同型，终审 A Minor 8）。 */
     private fun requireAvailable() {
         when (fault) {
             Fault.Offline -> throw IOException("offline")
-            Fault.ServerError503 -> throw IOException("503")
+            Fault.ServerError503 -> throw ServerBusyException()
             Fault.None, Fault.CorruptWrite -> Unit
         }
     }

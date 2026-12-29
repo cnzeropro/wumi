@@ -21,6 +21,7 @@ import org.zero.wumi.di.KEY_LAST_SYNC_AT
 import org.zero.wumi.di.KEY_SYNC_DAV_PASS
 import org.zero.wumi.di.KEY_SYNC_URL
 import org.zero.wumi.di.KEY_SYNC_USER
+import org.zero.wumi.sync.backend.WebDavBackend
 import org.zero.wumi.sync.crypto.PassStore
 import org.zero.wumi.sync.engine.KEY_ABANDONED_FILES
 import org.zero.wumi.sync.engine.KEY_CONSUMED_SHARDS
@@ -177,8 +178,11 @@ class SyncViewModel @Inject constructor(
         try {
             val newUrl = f.url.trim()
             val newUser = f.user.trim()
+            // 换仓库判定按规范化后的地址比较（终审 A Minor 5）：仅尾斜杠或路径 `//` 写法不同
+            // 是同一仓库，按原文串比较会误清进度键并全量重拉（LWW 幂等、无数据损失，仅浪费流量）
             val repoChanged =
-                settingDao.get(KEY_SYNC_URL).orEmpty() != newUrl || settingDao.get(KEY_SYNC_USER).orEmpty() != newUser
+                WebDavBackend.normalizeBaseUrl(settingDao.get(KEY_SYNC_URL).orEmpty()) != WebDavBackend.normalizeBaseUrl(newUrl) ||
+                    settingDao.get(KEY_SYNC_USER).orEmpty() != newUser
             if (repoChanged) {
                 settingDao.delete(KEY_LAST_SYNC_AT)
                 settingDao.delete(KEY_CONSUMED_SHARDS)

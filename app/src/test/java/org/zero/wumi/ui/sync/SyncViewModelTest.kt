@@ -225,6 +225,24 @@ class SyncViewModelTest {
     }
 
     @Test
+    fun saveAndTest_treats_differently_written_same_url_as_same_repo() = runTest(dispatcher) {
+        advanceUntilIdle()
+        vm.fillForm()
+        vm.saveAndTest().join()
+        assertEquals("连接成功", nextMessage())
+        db.settingDao().put(SettingEntity(KEY_LAST_SYNC_AT, "123"))
+        db.settingDao().put(SettingEntity(KEY_CONSUMED_SHARDS, """["ops/0001-a-1234.json.enc"]"""))
+
+        // 同一仓库仅写法不同（多打尾斜杠 + 路径双斜杠）：规范化后地址相同 → 不判换仓库，
+        // 进度键与「上次同步」保留（原文串比较会误清并全量重拉，终审 A Minor 5）
+        vm.update { it.copy(url = "https://dav.jianguoyun.com/dav//") }
+        vm.saveAndTest().join()
+
+        assertEquals("进度键保留", """["ops/0001-a-1234.json.enc"]""", db.settingDao().get(KEY_CONSUMED_SHARDS))
+        assertEquals("上次同步保留", "123", db.settingDao().get(KEY_LAST_SYNC_AT))
+    }
+
+    @Test
     fun saveAndTest_clears_progress_keys_but_keeps_reconcile_when_repo_changes() = runTest(dispatcher) {
         advanceUntilIdle()
         vm.fillForm()
@@ -437,11 +455,11 @@ class SyncViewModelTest {
         // 失败方向：旧格式清单 → 版本门禁；VM 未经任何手动入口
         putManifest(1)
         assertEquals(
-            SyncEngine.SyncResult.Failed("仓库格式过旧，请清空云端同步目录后重新配置"),
+            SyncEngine.SyncResult.Failed("仓库格式过旧，请清空云端同步目录后重新同步"),
             settingsEngine.sync(),
         )
         vm2.status.first { it.error != null }
-        assertEquals("自动同步失败 → 状态卡跟随显示原因", "仓库格式过旧，请清空云端同步目录后重新配置", vm2.status.value.error)
+        assertEquals("自动同步失败 → 状态卡跟随显示原因", "仓库格式过旧，请清空云端同步目录后重新同步", vm2.status.value.error)
 
         // 成功方向：换成当前格式 → 错误清除，「上次同步」跟随引擎 lastOkAt
         putManifest(2)

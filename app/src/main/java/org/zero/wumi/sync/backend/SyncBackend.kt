@@ -59,7 +59,8 @@ interface SyncBackend {
     suspend fun put(path: String, bytes: ByteArray, ifMatch: String?): PutResult
 
     /**
-     * 列出 [path] 的直接子项（非递归）：文件与子目录（子目录 path 以 `/` 结尾）。
+     * 列出 [path] 的直接子项（非递归）：**仅返回直接子文件**——目录条目（含集合自身占位）
+     * 被过滤（同步模型是扁平文件集，无目录遍历需求）。
      *
      * 契约：目录不存在（如 PROPFIND 404）≡ 无子项——返回空列表而非抛异常
      * （全新账号首次配置探测可达，M-A 修复）。

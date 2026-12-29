@@ -28,8 +28,10 @@ import org.xmlpull.v1.XmlPullParserFactory
  *   的路径回 400，真云实测）。
  * - [list] 返回的 [RemoteFile.path] 已剥去 baseUrl 的路径前缀（如 `/dav`），可直接回传 get/put；
  *   仅返回直接子文件——自身条目与以 `/` 结尾的子目录占位被过滤（同步模型是扁平文件集，无目录遍历需求）。
- * - ETag 降级：响应缺 `ETag` 头时以本地时间戳充数（CAS 退化为尽力而为，不阻塞同步主流程），
- *   供真服务（如坚果云）实测核对后调整。
+ * - ETag 前提（服务器兼容性，v0.4）：清单一律 `If-Match` CAS，**GET 不回 `ETag` 头的服务器
+ *   无法与之配合**——本实现以本地时间戳占位保持 [PutResult.Ok.etag] 非空契约，占位值与真实
+ *   etag 不符使下一次 If-Match 必 412、3 轮耗尽 → 同步整体 Failed（是硬失败而非「尽力而为」
+ *   的降级路径）。坚果云实测 GET 回真实 ETag，不受影响。
  *
  * @param baseUrl 服务根地址（可含路径，如 `https://dav.jianguoyun.com/dav`）
  * @param user Basic Auth 用户名
@@ -271,8 +273,10 @@ class WebDavBackend(
          * 规范化用户输入的服务根地址：去首尾空白与尾斜杠，并把路径里的连续斜杠折叠为单个
          * （方案与主机部分不动）。OkHttp 会原样保留路径里的空段，而坚果云对含 `//` 的路径回
          * 400 IllegalArgument「the nustore path is not valid」（2026-12-29 真云实测）。
+         * internal：设置页「换仓库判定」也按规范化后的地址比较（终审 A Minor 5——仅尾斜杠
+         * 或 `//` 写法不同是同一仓库，按原文串比较会误清进度并全量重拉）。
          */
-        private fun normalizeBaseUrl(raw: String): String {
+        internal fun normalizeBaseUrl(raw: String): String {
             val trimmed = raw.trim().trimEnd('/')
             val schemeEnd = trimmed.indexOf("://") + 3
             if (schemeEnd < 3) return trimmed // 无方案头：畸形地址交给上层按既有方式报错，不在此猜

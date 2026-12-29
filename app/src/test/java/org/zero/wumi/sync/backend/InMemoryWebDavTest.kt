@@ -152,11 +152,12 @@ class InMemoryWebDavTest {
     }
 
     @Test
-    fun server_error_503_fault_throws_io_exception_on_get_and_put() = runTest {
+    fun server_error_503_fault_throws_server_busy_on_get_and_put() = runTest {
         val dav = InMemoryWebDav(fault = Fault.ServerError503)
-        // 与 Offline 同走不可用分支，但 spec §9.1 对 503 的处理分支独立——单独钉住防实现合并
-        assertThrows<IOException> { dav.get("/wumi/m.enc") }
-        assertThrows<IOException> { dav.put("/wumi/m.enc", byteArrayOf(1), null) }
+        // 与生产 WebDavBackend 的 503 映射同型（终审 A Minor 8）：抛专用 ServerBusyException
+        // 而非普通 IOException——引擎级 503 用例不再需要手写 busy 后端。Offline 分支独立，单独钉住
+        assertThrows<ServerBusyException> { dav.get("/wumi/m.enc") }
+        assertThrows<ServerBusyException> { dav.put("/wumi/m.enc", byteArrayOf(1), null) }
     }
 
     @Test
